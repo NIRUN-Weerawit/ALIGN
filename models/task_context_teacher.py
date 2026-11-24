@@ -155,7 +155,7 @@ def group_contrastive(tokens, labels, temperature=.15):
     return -(log_probability*positive).sum(1)[valid].div(positive.sum(1)[valid]).mean()
 
 
-def teacher_loss(model, output, batch, *, diffusion_weight=1.):
+def teacher_loss(model, output, batch, *, diffusion_weight=1., group_weight=.1):
     terminal = F.smooth_l1_loss(output["terminal"].float(),batch["terminal"][:,None].expand_as(output["terminal"]).float())
     procedure = F.smooth_l1_loss(output["procedure"].float(),batch["procedure"][:,None].expand_as(output["procedure"]).float())
     state = F.smooth_l1_loss(output["procedure_states"].float(),batch["procedure_states"][:,None].expand_as(output["procedure_states"]).float())
@@ -165,5 +165,5 @@ def teacher_loss(model, output, batch, *, diffusion_weight=1.):
     variance = F.relu(.5-tokens.float().std(0,unbiased=False)).mean()
     diffusion = (model.diffusion.loss(batch["actions"].flatten(0,1),output["condition"])
                  if diffusion_weight else regression*0)
-    loss = diffusion_weight*diffusion + regression + .5*terminal + .5*(procedure+state)/2 + .1*group + .01*variance
+    loss = diffusion_weight*diffusion + regression + .5*terminal + .5*(procedure+state)/2 + group_weight*group + .01*variance
     return loss,dict(diffusion=diffusion,regression=regression,terminal=terminal,procedure=procedure,state=state,group=group,variance=variance)

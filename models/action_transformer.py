@@ -47,7 +47,7 @@ class ActionTransformer(nn.Module):
     ``unet`` on the owning policy is retained for sampler/checkpoint integration.
     """
     def __init__(self, *, action_dim, cond_dim, time_dim, width, layers=4, heads=8,
-                 aci=None):
+                 aci=None, two_block_loop=False):
         super().__init__()
         if heads < 1 or width < 4 or width % 4 or width % heads or layers < 2:
             raise ValueError('Transformer width must divide heads and four; at least two layers and positive heads are required')
@@ -55,7 +55,11 @@ class ActionTransformer(nn.Module):
         self.input_proj = nn.Linear(action_dim, width)
         self.position = SinusoidalPositionalEncoding(width)
         self.time = nn.Linear(time_dim, width)
-        self.blocks = nn.ModuleList([ActionBlock(width, heads) for _ in range(layers)])
+        if two_block_loop and layers % 2:
+            raise ValueError('Two-block looping requires an even transformer depth')
+        self.layers = layers
+        unique_blocks = 2 if two_block_loop else layers
+        self.blocks = nn.ModuleList([ActionBlock(width, heads) for _ in range(unique_blocks)])
         self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, action_dim))
         self.aci = aci is not None
         self.visual_projection = None
@@ -116,6 +120,7 @@ class ActionTransformer(nn.Module):
                 dim, token_dim = self.inline_visual
                 visual_kv = self.prepare_visual_context(cond[:, -1, :dim].reshape(len(cond), -1, token_dim))
             if visual_kv is not None:banks.append((*visual_kv, None))
-        for i, block in enumerate(self.blocks):
+        for i in range(self.layers):
+            block = self.blocks[i % len(self.blocks)]
             x = block(x, global_condition, banks[i % len(banks)])
         return self.output(x)

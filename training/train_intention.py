@@ -367,6 +367,7 @@ def build_model(args, num_cameras, device):
         head_type=args.head_type,
         task_context_bag_text=args.task_context_bag_text,
         action_backbone=args.action_backbone, transformer_layers=args.transformer_layers, transformer_heads=args.transformer_heads,
+        transformer_two_block_loop=args.transformer_two_block_loop,
         head_d_model=args.head_d_model,
         head_nhead=args.head_nhead,
         head_num_layers=args.head_num_layers,
@@ -1465,6 +1466,8 @@ def parse_args():
     # Head selection
     parser.add_argument("--action-backbone", choices=["unet", "transformer"], default="unet")
     parser.add_argument("--transformer-layers", type=int, default=4)
+    parser.add_argument("--transformer-two-block-loop", action="store_true",
+                        help="Reuse two alternating blocks across the configured transformer depth.")
     parser.add_argument("--transformer-heads", type=int, default=8)
     parser.add_argument("--head-type", choices=["transformer", "mamba", "hybrid", "diffusion", "flow_matching"],
                         default="diffusion",
@@ -1625,7 +1628,7 @@ def parse_args():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     add_future_arguments(parser)
     from data.task_context_policy_dataset import add_context_policy_arguments
-    parser.add_argument('--save-all-checkpoints', action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument('--save-all-checkpoints', action=argparse.BooleanOptionalAction, default=False,
                         help='Save independent metric winners and a lightweight last model, alongside selected best and training recovery')
     add_context_policy_arguments(parser)
     from models.vision_config import add_vision_arguments, feature_width

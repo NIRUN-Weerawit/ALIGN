@@ -93,3 +93,26 @@ def test_new_training_defaults_to_large_and_explicit_legacy_remains_available():
     assert large.vision_backbone=="dinov2_vitl14" and large.raw_dim==1024
     base=parse_args(["--output","/tmp/not-created","--vision-backbone","dinov2_vitb14"])
     assert base.raw_dim==768
+
+
+def test_cache_generation_uses_strict_fp32_and_records_precision(tmp_path,monkeypatch):
+    import json
+    source=tmp_path/'tiny.h5'
+    with h5py.File(source,'w') as f:
+        f.create_dataset('ep_000000/frames/image',data=np.zeros((2,2,2,3),dtype=np.uint8))
+    class Encoder(nn.Module):
+        raw_dim=1024
+        def forward(self,images):
+            return torch.zeros(len(images),257,self.raw_dim)
+    def build(*args):
+        assert not torch.backends.cuda.matmul.allow_tf32
+        return Encoder()
+    monkeypatch.setattr(torch.backends.cuda.matmul,'allow_tf32',True)
+    monkeypatch.setattr(precompute,'build_encoder',build)
+    output=tmp_path/'cache'
+    monkeypatch.setattr(sys,'argv',['precompute','--data',str(source),'--cameras','image',
+        '--output',str(output),'--device','cpu','--vision-backbone','dinov2_vitl14'])
+    precompute.main()
+    metadata=json.loads((output/'index.json').read_text())['__meta__']
+    assert metadata['dtype']=='float32' and metadata['matmul_tf32'] is False
+    assert np.load(output/'ep_000000.npy').shape==(2,257,1024)

@@ -6,6 +6,24 @@ from models.context_aci_head import ACIContextDiffusionPolicyHead, ACIContextFlo
 
 torch.set_num_threads(2)
 
+def test_two_block_loop_reuses_weights_and_attention_banks():
+    model = ActionTransformer(action_dim=7, cond_dim=12, time_dim=16,
+                              width=32, two_block_loop=True)
+    model.configure_visual_context(token_dim=2, num_cameras=1)
+    calls = []
+    def record(block, args):
+        calls.append((block, args[2][0]))
+    for block in model.blocks:
+        block.register_forward_pre_hook(record)
+    model(torch.randn(1, 4, 7), torch.randn(1, 1, 12), torch.randn(1, 16),
+          visual_context=torch.randn(1, 256, 2)).sum().backward()
+    first, second = model.blocks
+    assert [block for block, _ in calls] == [first, second, first, second]
+    assert calls[0][1] is calls[2][1]
+    assert calls[1][1] is calls[3][1]
+    assert calls[0][1] is not calls[1][1]
+    assert all(block.query.weight.grad is not None for block in model.blocks)
+
 @pytest.mark.parametrize('flow', [False, True])
 @pytest.mark.parametrize('aci', [False, True])
 def test_loss_sample_masks_roundtrip(flow, aci):
@@ -71,6 +89,8 @@ def test_model_memory_temporal_context_and_reload(monkeypatch,bundle,tmp_path,ki
         task_context_trainable=trainable,task_context_summary_trainable=trainable,
         use_memory_bank=True,memory_mode='episodic',memory_patch_retrieval=True,
         memory_temporal_cognitive=True)
+    if kind == 'flow_matching' and trainable:
+        config.update(transformer_layers=4, transformer_two_block_loop=True)
     model=ALIGNIntentionModel(**config,task_context_checkpoint=str(bundle)).train()
     model._build_head_and_bank(1024)
     model.memory_module.reset(2,torch.device("cpu"))
@@ -95,6 +115,10 @@ def test_cli_defaults_and_options():
     args=parse_args(['--output','unused','--action-backbone','transformer','--transformer-layers','6','--transformer-heads','8'])
     assert (args.action_backbone,args.transformer_layers,args.transformer_heads)==('transformer',6,8)
     assert legacy_resume_defaults({})['action_backbone']=='unet'
+    assert not args.transformer_two_block_loop
+    looped = parse_args(['--output', 'unused', '--action-backbone', 'transformer',
+                         '--transformer-two-block-loop'])
+    assert looped.transformer_two_block_loop and looped.transformer_layers == 4
 
 @pytest.mark.parametrize('kind', ['diffusion','flow_matching'])
 @pytest.mark.parametrize('device_name', ['cpu','cuda'])

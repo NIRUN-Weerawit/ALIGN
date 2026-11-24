@@ -143,6 +143,7 @@ class ALIGNIntentionModel(nn.Module):
         policy_temporal_width: int = 128,
         policy_temporal_layers: int = 1,
         task_context_source: str = "student",
+        transformer_two_block_loop: bool = False,
     ):
         super().__init__()
         self.state_dim = state_dim
@@ -291,6 +292,9 @@ class ALIGNIntentionModel(nn.Module):
         if action_backbone == "transformer" and head_type not in ("diffusion", "flow_matching"):
             raise ValueError("Transformer backbone requires diffusion or flow_matching")
         self.action_backbone = action_backbone
+        if transformer_two_block_loop and action_backbone != 'transformer':
+            raise ValueError('Two-block looping requires the transformer action backbone')
+        self.transformer_two_block_loop = transformer_two_block_loop
         self.transformer_layers = transformer_layers
         self.transformer_heads = transformer_heads
         self.head_type = head_type
@@ -488,6 +492,7 @@ class ALIGNIntentionModel(nn.Module):
             head.unet = ActionTransformer(action_dim=self.action_dim,
                 cond_dim=head.cond_dim, time_dim=head.time_dim, width=self.head_d_model,
                 layers=self.transformer_layers, heads=self.transformer_heads,
+                two_block_loop=self.transformer_two_block_loop,
                 aci=head.unet if self.task_context_fusion == 'aci' and self.task_context is not None else None)
 
         if self.visual_token_attention and hasattr(self.intention_head,"unet"):

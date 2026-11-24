@@ -42,3 +42,7 @@ paper/test_output/
 
 # Isolated optional XVLA evaluation runtime
 .venv-xvla-eval/
+
+# ALIGN WebUI state and local host config
+.webui/
+webui/hosts.yaml

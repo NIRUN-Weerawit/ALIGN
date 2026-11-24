@@ -55,6 +55,91 @@ LIBERO's task predicate, never timeout alone. Completed episode results remain
 available if a later episode fails. Existing result directories are protected
 from overwriting; use a new `--out-dir` for each run.
 
+## X-VLA rollouts as an expert-prefix dataset
+
+`tools/record_xvla_expert_dataset.py` turns successful native rollouts into an
+ALIGN-schema HDF5 that the evaluator can use as the expert prefix. No model is
+loaded: each rollout is rebuilt from its saved pre-settling state and executed
+absolute commands. With several `--native-results` directories, each episode
+uses the first successful rollout in that order.
+
+The current dataset has all 44 episodes: 43 from the main native evaluation
+(`eval/libero_results/xvla_native_goal_44`) and `ep_000318` from a re-run on the
+same pinned scene. That episode timed out with the original sampling seed 42
+(again on re-run), and succeeded with sampling seeds 43-47
+(`reports/xvla_ep318_rerun_20261129`); seed 43 is used. Because that episode was
+retried until it succeeded, the dataset is a set of successful demonstrations,
+not a success-rate sample; X-VLA's evaluated success rate remains 43/44.
+
+```bash
+export PYTHONPATH=/home/whinnoy/.local/share/align/LIBERO MUJOCO_GL=egl PYOPENGL_PLATFORM=egl
+/home/whinnoy/.venvs/align-ablation/bin/python tools/record_xvla_expert_dataset.py \
+  --native-results eval/libero_results/xvla_native_goal_44 reports/xvla_ep318_rerun_20261129/seed_43 \
+  --out /media/whinnoy/Extreme-Linux/ALIGN_data/expert_datasets/libero_goal_xvla_native_44.h5 \
+  --episode-list reports/xvla_expert_dataset_20261129/with_ep318/episodes.txt \
+  --report reports/xvla_expert_dataset_20261129/with_ep318/recording_report.json
+```
+
+`data/libero_goal_xvla_native.h5` links to this 44-episode file. The earlier
+43-episode file (`expert_datasets/libero_goal_xvla_native.h5`, reports in
+`reports/xvla_expert_dataset_20261129/`) is kept unchanged.
+
+Recording contract:
+
+- X-VLA commands absolute OSC goals. In the recorded episodes, 303 of 4,481
+  steps (6.8%) would need a delta beyond the controller's input range (15% of
+  all native steps, counting the failed 800-step episode), so actions are stored as executed absolute
+  commands, `[x, y, z, rx, ry, rz]` world frame, axis-angle, with the gripper in
+  ALIGN's 0=closed/1=open convention. `meta/action_space` is `absolute_osc`
+  (`eval/expert_dataset.py`). `actions_delta_equivalent` holds the unclipped
+  delta command for the same goal as a reference; it is not replayable.
+- Pass 1 reproduces the evaluated rollout in the native reset path (same success
+  step, measured pre-action positions within 2 mm; observed about 0.56 mm).
+- Pass 2 records frames, poses and actions from the evaluator's own reset path
+  (`env.reset()`, then restoring the post-settling `initial_sim_state`). That
+  restore is not bit-identical to the native run (up to about 1.6 cm), so the
+  recorded trajectory is the open-loop replay of X-VLA's commands from that
+  state, holding the final goal for up to 50 steps if it finishes late. An
+  episode that no longer succeeds is dropped and listed in the report.
+- `initial_sim_state` is the post-settling state, so every evaluator seed starts
+  from the same scene. Replays are bit-exact only with `--seed 42` (the
+  recording seed); the seed still affects the environment's prior reset, and
+  with `--seed 43` all 43 replays still pass (mean EEF error at most 2.9 mm)
+  but 12 finish a step or so off. Demonstration lengths are X-VLA's step counts,
+  so `--switch-at` handover steps differ from the original demonstrations.
+- Episode lengths, divergences and hold steps are stored as group attributes and
+  in the JSON report.
+
+Recorded 2026-11-29 (44-episode file): none dropped; the 43 shared episodes are
+identical to the earlier 43-episode file. The evaluator `--replay-only` check
+with the standard 44-episode list passes 44/44 (max mean EEF error 1.1e-8 m,
+success on the recorded final step); see
+`reports/xvla_expert_dataset_20261129/with_ep318/`. Earlier 43-episode figures:
+43 episodes, none dropped. Native-path reproduction is
+within 0.66 mm. Evaluator-path trajectories differ from the native run by up to
+4.2 cm (12 episodes over 5 mm), and 8 episodes needed 1-4 held-goal steps.
+The evaluator's `--replay-only` check on all 43 passes (max mean EEF error
+1.1e-8 m, success on the recorded final step);
+see `reports/xvla_expert_dataset_20261129/`.
+
+Use it with the base dataset, which still defines episode selection and the
+checkpoint's protected split:
+
+```bash
+python eval/eval_libero_v4_trajectory.py --checkpoint <ckpt> \
+  --data data/libero_goal.h5 \
+  --expert-data data/libero_goal_xvla_native.h5 \
+  --val-episodes checkpoints/piper_v4_ablation_val_episodes.txt \
+  --switch-at 0.4 ...
+```
+
+With `absolute_osc` expert data the evaluator replays and executes expert steps
+with the absolute controller and switches to delta control at the handover step,
+before the policy's first action. It requires `--physics-backend mujoco`,
+rejects `--initial-states` and expert noise above 1e-4 (units are metres and
+radians), and records the expert file's path, SHA-256 and provenance in the
+result protocol. Delta datasets behave exactly as before.
+
 ## Shared ALIGN rollout protocol
 
 Use `lerobot/xvla-libero` as a policy backend in
@@ -171,3 +256,27 @@ Sources:
   other jobs left only about 1.9 GiB free.
 - Artifacts: `reports/xvla_libero_adapter_2026_10_16/cpu_smoke_final/` and
   `reports/xvla_libero_adapter_2026_10_16/download_manifest.json`.
+
+## Train an X-VLA action transformer on the ALIGN Goal split
+
+Use the canonical ALIGN split with 384 training episodes and 44 held-out
+episodes. The trainer loads only the Florence-2 weights from the encoder source,
+freezes that entire module, and initializes a fresh action transformer and soft
+prompts. With the LIBERO checkpoint as the encoder source, the frozen encoder may
+already have seen LIBERO data.
+
+```bash
+.venv-xvla-eval/bin/python scripts/train_xvla_libero.py \
+  --encoder-source /path/to/local/xvla-libero/snapshot \
+  --tokenizer /path/to/local/bart-large/snapshot \
+  --output runs/xvla_goal --epochs 100 --batch-size 4 --chunk-size 4
+```
+
+Training uses the two recorded RGB views and the first recorded instruction.
+EE6D chunks use the measured pose at frame t+1 as the target for each command at
+frame t, with the recorded gripper command converted to X-VLA polarity. The
+loader includes only complete chunks within each episode. The held-out episodes
+select the best checkpoint by mean validation loss. Point the LIBERO X-VLA
+evaluator at the output directory's `best/` subdirectory.
+
+For a smoke test, append `--max-batches 1` and set `--epochs 1 --batch-size 1`.

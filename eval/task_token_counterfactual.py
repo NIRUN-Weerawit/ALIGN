@@ -11,6 +11,17 @@ from eval.context_interventions import intervene
 ARMS = ('normal', 'repeat', 'same_task', 'wrong_task', 'no_task')
 
 
+def validate_intervention_timing(job, switch_at, context_mode, action_horizon):
+    """An autonomous donor acts at step zero without freezing an empty prefix."""
+    if action_horizon != 1:
+        raise ValueError('Require action horizon 1')
+    if job.get('autonomous', False):
+        if switch_at != 0 or context_mode != 'dynamic' or job['arm'] != 'same_task':
+            raise ValueError('Autonomous GT donor requires same_task, switch-at 0 and dynamic context')
+    elif context_mode != 'handover' or not 0 < switch_at < 1:
+        raise ValueError('Require a nonempty expert prefix and fixed handover')
+
+
 def array_hash(value):
     if isinstance(value, torch.Tensor):
         value = value.detach().float().cpu().numpy()
@@ -222,8 +233,7 @@ def run_cli(job_path, evaluator_args):
         alternative=dict(task=wrong_task,definition=robosuite_parse_problem(wrong_bddl))
         env=PassiveEnvironmentAudit(kwargs['env'],alternative)
         kwargs['env']=env
-        if kwargs['action_horizon']!=1 or kwargs['task_context_mode']!='handover':
-            raise ValueError('Require action horizon 1 and fixed handover')
+        validate_intervention_timing(job, kwargs['switch_at'], kwargs['task_context_mode'], kwargs['action_horizon'])
         seed=ev.episode_random_seed(job['seed'],key)
         with AuditedTaskIntervention(model.intention_head,job['arm'],switch,seed,estimator,replacement) as hook:
             result=original(**kwargs)
@@ -231,6 +241,7 @@ def run_cli(job_path, evaluator_args):
             raise ValueError('Expected one head call per real observation')
         info=hook.save(output/key,row['actual_task'],donor)
         info.update(initial_environment=env.initial,environment_steps=env.steps,
+            autonomous=bool(job.get('autonomous',False)), intervention_start_step=switch,
             expert_prefix_actions_sha256=array_hash(result['executed_actions'][:switch]),
             expert_prefix_poses_sha256=array_hash(result['sim_positions'][:switch]),
             alternative_goal=dict(task=wrong_task,available=env.alternative_reason is None,
@@ -251,6 +262,11 @@ def run_cli(job_path, evaluator_args):
     if count!=len(job['episodes']):raise ValueError('Missing planned episodes')
     path=Path(job['out_dir'])/'result.json'
     report=json.loads(path.read_text())
+    if job.get('autonomous', False):
+        report['evaluation_kind']='privileged autonomous correct-task donor diagnostic'
+        report['evaluation_protocol'].update(privileged=True,deployable=False,
+            ground_truth_is_model_input=True,expert_prefix_steps=0,
+            task_snapshot_selection='GT-selected fixed native training donor from initial observation')
     for row in report['episodes']:
         row['task_token_intervention']=episode_info[row['episode']]
     path.write_text(json.dumps(report,indent=2)+'\n')

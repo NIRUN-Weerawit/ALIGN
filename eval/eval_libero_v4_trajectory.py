@@ -42,8 +42,51 @@ from data.align_dataset import ALIGNDataset, head_collate
 from eval.eval_intention import load_intention_model
 from eval.libero_protocol import (select_evaluation_episodes, context_handover_mode,
     reset_simulation, load_initial_sim_state, task_succeeded, assess_expert_replay)
-from eval.task_estimation import TaskLabelEstimator, TaskEstimationTrace, PeakTaskSnapshot, summarize_task_estimation
+from eval.task_estimation import TaskLabelEstimator, TaskEstimationTrace, PeakTaskSnapshot, StableTaskSnapshot, summarize_task_estimation
 from eval.evaluation_summary import write_evaluation_summary, render_evaluation_summary
+
+
+SPLIT_PARTITIONS = ('train_episodes', 'development_episodes', 'confirmation_episodes')
+
+
+def resolve_split_prefix(prefix, data_path):
+    """'auto' derives '<data stem>__' (multi-dataset split keys); None/'' disables filtering."""
+    if not prefix:
+        return None
+    return Path(data_path).stem + '__' if prefix == 'auto' else prefix
+
+
+EPISODE_LISTS = ('val_episodes', 'train_episodes')
+
+
+def _strip_split_keys(keys, prefix):
+    return [key.removeprefix(prefix) for key in keys if isinstance(key, str) and key.startswith(prefix)]
+
+
+def filter_split_prefix(config, prefix):
+    """Keep only saved episode keys starting with prefix, with the prefix removed.
+
+    A multi-dataset checkpoint stores keys like 'libero_goal__demo_0'; evaluating on
+    one single-dataset HDF5 needs them restricted to that dataset. This applies to the
+    protected task_context_split partitions and to the plain val_episodes /
+    train_episodes lists (multi-dataset ablations without task context have no
+    task_context_split). Returns a shallow copy and leaves config untouched; an
+    empty prefix returns config itself.
+    """
+    if not prefix:
+        return config
+    updates = {}
+    split = config.get('task_context_split')
+    if split is not None:
+        split = dict(split)
+        for name in SPLIT_PARTITIONS:
+            if isinstance(split.get(name), list):
+                split[name] = _strip_split_keys(split[name], prefix)
+        updates['task_context_split'] = split
+    for name in EPISODE_LISTS:
+        if isinstance(config.get(name), list):
+            updates[name] = _strip_split_keys(config[name], prefix)
+    return dict(config, **updates) if updates else config
 
 
 def summarize_task_success(episode_results):
@@ -59,6 +102,8 @@ def summarize_task_success(episode_results):
         for task, counts in sorted(tasks.items())
     }
 from data.gripper_state import previous_gripper_commands, carry_gripper_state, executed_binary_gripper
+from eval.expert_dataset import (ABSOLUTE_OSC, DELTA_OSC, dataset_action_space, osc_delta_mode,
+                                 pad_expert_actions, set_osc_absolute)
 
 # MuJoCo / LIBERO imports (optional — only needed for --use-mujoco)
 try:
@@ -481,8 +526,12 @@ def run_replay_in_sim(
     rotation_convention: str = "libero",
     initial_sim_state=None,
     record_frames: bool = True,
+    expert_action_space: str = DELTA_OSC,
 ) -> Dict:
     """Replay dataset's expert actions in MuJoCo sim. Record frames.
+
+    Absolute-OSC expert datasets (eval/expert_dataset.py) are replayed with the
+    absolute controller; the controller returns to delta mode afterwards.
 
     This shows what the sim looks like if you apply the expert actions
     from the dataset. The sim state is reset, then each step applies
@@ -496,6 +545,10 @@ def run_replay_in_sim(
           - n_steps: number of steps run
     """
     obs = reset_simulation(env, initial_sim_state)
+    # Reset rebuilds robosuite controllers, so select the mode afterwards.
+    absolute_expert = expert_action_space == ABSOLUTE_OSC
+    if absolute_expert:
+        set_osc_absolute(env, True)
     frames = []
     sim_positions = []
     errors = []
@@ -508,11 +561,8 @@ def run_replay_in_sim(
         # Pad with zero gripper
         pad = np.zeros((actions.shape[0], 7 - actions.shape[1]), dtype=actions.dtype)
         actions = np.concatenate([actions, pad], axis=1)
-    # Hold the final gripper command; padded motion must be zero.
-    if len(actions) < max_steps:
-        pad = np.tile(np.zeros_like(actions[-1:]), (max_steps - len(actions), 1))
-        pad[:, 6] = actions[-1, 6]
-        actions = np.concatenate([actions, pad], axis=0)
+    # Hold the final gripper command and pose (zero delta or repeated absolute goal).
+    actions = pad_expert_actions(actions, max_steps, expert_action_space)
 
     first_success_step = -1 if success else None
     for step in range(0 if success else max_steps):
@@ -544,6 +594,8 @@ def run_replay_in_sim(
         sim_positions[-1] = sim_eef_after
         if success:
             break
+    if absolute_expert:
+        set_osc_absolute(env, False)
 
     return {
         "frames": frames,
@@ -602,8 +654,12 @@ def run_model_in_sim(
     task_estimator=None,
     actual_task_name: Optional[str] = None,
     task_context_oracle=None,
+    expert_action_space: str = DELTA_OSC,
 ) -> Dict:
     """Run V4 model in MuJoCo sim. Record frames.
+
+    With an absolute-OSC expert dataset, expert steps use the absolute
+    controller and the controller switches to delta mode at the handover.
 
     If `timing_log` is provided, each step appends a dict with per-step
     timing information (used by tools/measure_action_horizon_speed.py
@@ -662,10 +718,7 @@ def run_model_in_sim(
         actions = np.concatenate([actions, pad], axis=1)
     ep_len = n_actions
     # Expert-only tail holds position and the last gripper command.
-    if len(actions) < max_steps:
-        pad = np.zeros((max_steps - len(actions), 7), dtype=actions.dtype)
-        pad[:, 6] = actions[-1, 6]
-        actions = np.concatenate([actions, pad], axis=0)
+    actions = pad_expert_actions(actions, max_steps, expert_action_space)
     obs = reset_simulation(env, initial_sim_state)
     frames = []
     sim_positions = []
@@ -737,14 +790,19 @@ def run_model_in_sim(
     if 0 < switch_at < 1 and switch_step >= max_steps:
         raise ValueError('max_steps ends before requested handover')
     resolved_context_mode = context_handover_mode(task_context_mode, switch_step, switch_at == 1)
+    # Reset rebuilt the controller in delta mode; absolute experts need absolute
+    # control until the handover step switches it back.
+    absolute_expert = expert_action_space == ABSOLUTE_OSC and switch_step > 0
+    if absolute_expert:
+        set_osc_absolute(env, True)
     if task_context_oracle is not None and (resolved_context_mode != 'handover' or task_estimator is None
             or getattr(model,'task_context',None) is None):
         raise ValueError('Oracle context requires a context policy, estimator, and explicit handover snapshot')
     peak_snapshot = None
-    if getattr(model,'task_context',None) is not None and resolved_context_mode == 'freeze':
+    if getattr(model,'task_context',None) is not None and resolved_context_mode in ('freeze', 'stable'):
         if task_estimator is None:
-            raise ValueError('Highest-score freeze requires --task-estimator; use handover for the legacy snapshot or dynamic for continuing tokens')
-        peak_snapshot = PeakTaskSnapshot(task_estimator)
+            raise ValueError('Stable/highest-score selection requires --task-estimator; use handover for the legacy snapshot or dynamic for continuing tokens')
+        peak_snapshot = (StableTaskSnapshot if resolved_context_mode == 'stable' else PeakTaskSnapshot)(task_estimator)
     task_trace = None
     if task_estimator is not None:
         if getattr(model,'task_context',None) is None or intention_stream is None:
@@ -999,8 +1057,16 @@ def run_model_in_sim(
 
         # Native policy chunks may contain absolute goals. Convert only when
         # executing, using the current pose even when reusing a queued chunk.
+        if absolute_expert and step == switch_step:
+            # Handover: the policy acts through the delta controller from this step.
+            set_osc_absolute(env, False)
         if hasattr(model, "to_libero_action"):
-            a_model = model.to_libero_action(a_model, obs, env)
+            if absolute_expert and step < switch_step:
+                # Conversion targets the delta controller the policy uses after handover.
+                with osc_delta_mode(env):
+                    a_model = model.to_libero_action(a_model, obs, env)
+            else:
+                a_model = model.to_libero_action(a_model, obs, env)
         # 5. Build the final action
         a_model_scaled = a_model.copy()
         a_model_scaled[:6] *= action_scale
@@ -1084,9 +1150,10 @@ def run_model_in_sim(
         "action_magnitude_model": float(np.mean(np.linalg.norm(
             np.array(stored_actions)[:min(n_actions, max_steps), :6], axis=1
         ))) if stored_actions else 0.0,
-        "action_magnitude_dataset": float(np.mean(np.linalg.norm(
+        # Absolute expert rows are world poses, not commands comparable with the policy's deltas.
+        "action_magnitude_dataset": (None if expert_action_space == ABSOLUTE_OSC else float(np.mean(np.linalg.norm(
             actions[:min(n_actions, max_steps), :6], axis=1
-        ))),
+        )))),
         "success": success_after_handover and not success_before_handover,
         "task_estimation": task_trace.summary() if task_trace is not None else None,
         "task_estimation_trace": task_trace,
@@ -1252,6 +1319,11 @@ def main(argv=None):
     )
     parser.add_argument("--data", required=True,
                         help="Path to HDF5 dataset.")
+    parser.add_argument('--expert-data', default=None,
+                        help='Optional expert-prefix HDF5 (e.g. recorded native X-VLA rollouts). --data still '
+                             'defines episode selection and the checkpoint split; expert actions, poses, frames, '
+                             'initial states and demonstration lengths come from this file. Its meta/action_space '
+                             'may be absolute_osc (see eval/expert_dataset.py).')
     parser.add_argument("--checkpoint", required=True,
                         help="ALIGN .pt checkpoint, or XVLA HF snapshot/cache directory/repo ID")
     parser.add_argument("--policy-type", choices=["align", "xvla"], default="align")
@@ -1272,17 +1344,21 @@ def main(argv=None):
                         help="Path to a text file with episode keys to evaluate "
                              "(one per line, e.g. 'ep_000001'). "
                              "Use scripts/save_val_episodes.py to generate this from a training run.")
+    parser.add_argument('--split-prefix', default=None,
+                        help="Multi-dataset checkpoints: keep only protected-split keys with this prefix "
+                             "(e.g. 'libero_goal__') and strip it before matching --data episodes. "
+                             "'auto' uses '<--data file stem>__'. Default: no filtering.")
     parser.add_argument('--episode-set', choices=['development', 'comparison'], default='development',
                         help='Saved development by default; comparison uses an explicit episode file and reports training overlap')
     parser.add_argument('--preflight-only', action='store_true',
                         help='Validate checkpoint split, cameras and handover without loading DINO or running simulation')
     parser.add_argument('--replay-only', action='store_true',
                         help='Validate expert replay on the saved development split without loading the policy or DINO')
-    parser.add_argument('--task-context-mode', choices=['auto', 'freeze', 'handover', 'dynamic'], default='auto',
-                        help='Freeze: highest-score task snapshot from the first observation, replace only on a strictly higher score; '
+    parser.add_argument('--task-context-mode', choices=['auto', 'freeze', 'stable', 'handover', 'dynamic'], default='auto',
+                        help='Stable: EMA scores, five supporting observations and 0.1 margin. Freeze: highest-score task snapshot from the first observation, replace only on a strictly higher score; '
                              'requires --task-estimator. Handover: legacy fixed snapshot. Auto: freeze with a human prefix, dynamic otherwise')
     parser.add_argument('--task-estimator', default=None,
-                        help='Training-only task-label probe NPZ; supplies snapshot scores in freeze mode and task diagnostics in all modes')
+                        help='Training-only task-label probe NPZ; supplies snapshot scores in stable/freeze modes and task diagnostics in all modes')
     parser.add_argument('--oracle-task-bank', default=None,
                         help='Privileged evaluation-only bank of GT-selected native task snapshots')
     parser.add_argument('--oracle-task-mode', choices=['none','repair','episode'], default='none',
@@ -1311,6 +1387,11 @@ def main(argv=None):
                         help="Run episodes in MuJoCo sim (default on).")
     parser.add_argument("--no-mujoco", dest="use_mujoco", action="store_false",
                         help="Skip MuJoCo evaluation (offline only).")
+    parser.add_argument('--physics-backend', choices=['mujoco', 'warp', 'warp-resident'], default='mujoco',
+                        help='mujoco: CPU reference; warp: GPU physics with CPU substep controllers; warp-resident: GPU physics and substep OSC.')
+    parser.add_argument('--warp-device', default='cuda:0', help='Warp CUDA device (after CUDA_VISIBLE_DEVICES).')
+    parser.add_argument('--warp-contact-capacity', type=int, default=256)
+    parser.add_argument('--warp-constraint-capacity', type=int, default=1024)
     parser.add_argument("--save-video", action="store_true", default=True,
                         help="Save 3-panel side-by-side video (default on).")
     parser.add_argument("--no-video", dest="save_video", action="store_false",
@@ -1409,11 +1490,15 @@ def main(argv=None):
         parser.error('Camera order differs from checkpoint training cameras')
     if saved_cfg.get('num_cameras', len(args.cameras)) != len(args.cameras):
         parser.error('Camera count differs from checkpoint training cameras')
+    split_prefix = resolve_split_prefix(args.split_prefix, args.data)
     try:
         episodes, episode_selection = select_evaluation_episodes(
-            list_episodes(args.data), saved_cfg, args.val_episodes, args.n_episodes, args.episode_set)
+            list_episodes(args.data), filter_split_prefix(saved_cfg, split_prefix),
+            args.val_episodes, args.n_episodes, args.episode_set)
     except ValueError as error:
         parser.error(str(error))
+    if split_prefix:
+        episode_selection['split_prefix'] = split_prefix
     if not episodes:
         parser.error('No episodes selected')
     if args.out_dir is None:
@@ -1421,10 +1506,44 @@ def main(argv=None):
                         if args.policy_type == 'xvla' else
                         str(Path(args.checkpoint).parent / f'eval_corrected_{args.switch_at}_{args.task_context_mode}'))
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+    expert_path = args.expert_data or args.data
+    with h5py.File(expert_path, 'r') as source:
+        try:
+            expert_action_space = dataset_action_space(source)
+        except ValueError as error:
+            parser.error(str(error))
+        expert_source_meta = None
+        if args.expert_data and 'meta' in source and 'source' in source['meta']:
+            raw = source['meta']['source'][()]
+            raw = raw.decode() if isinstance(raw, bytes) else str(raw)
+            try:
+                expert_source_meta = json.loads(raw)
+            except ValueError:  # converted LeRobot datasets store a plain source name
+                expert_source_meta = raw
+    if expert_action_space == ABSOLUTE_OSC:
+        if args.physics_backend != 'mujoco':
+            parser.error('Absolute-OSC expert data is supported with --physics-backend mujoco only')
+        if args.noise_std > 1e-4:
+            parser.error('Absolute-OSC expert actions are metres/radians; expert noise above 1e-4 is not supported')
+        if args.initial_states:
+            parser.error('Absolute-OSC expert data embeds its paired initial states; omit --initial-states')
     preflight_episodes = []
-    with h5py.File(args.data, 'r') as source:
+    with h5py.File(expert_path, 'r') as source, h5py.File(args.data, 'r') as base:
+        missing = [key for key in episodes if key not in source]
+        if missing:
+            parser.error(f'Expert data is missing selected episodes {missing}; pass a matching --val-episodes file')
         for key in episodes:
             group = source[key]
+            if expert_action_space == ABSOLUTE_OSC and 'initial_sim_state' not in group:
+                parser.error(f'{key}: absolute-OSC expert episodes must embed the initial_sim_state '
+                             'their commands were recorded from')
+            if args.expert_data:
+                try:
+                    texts = [json.loads(h5[key]['texts'][()])[0] for h5 in (source, base)]
+                except (KeyError, ValueError, IndexError):
+                    parser.error(f'{key}: expert and base datasets need a task text')
+                if texts[0] != texts[1]:
+                    parser.error(f'{key}: expert task text differs from --data')
             if any(camera not in group['frames'] for camera in args.cameras):
                 parser.error(f'{key}: dataset is missing a requested camera')
             n = len(group['actions'])
@@ -1453,13 +1572,17 @@ def main(argv=None):
                 demonstration_initial_state_available=state_source != 'captured seeded reset'))
     from data.task_context_dataset import file_hash
     peak_selection = bool(saved_cfg.get('task_context_config') and not args.replay_only and
-                          any(row['context_mode']=='freeze' for row in preflight_episodes))
+                          any(row['context_mode'] in ('freeze','stable') for row in preflight_episodes))
     if peak_selection and task_estimator is None:
-        parser.error('Highest-score freeze requires --task-estimator; use --task-context-mode handover for a fixed handover snapshot')
-    evaluation_protocol = dict(schema='align-libero-evaluation-v4', episode_selection=episode_selection,
+        parser.error('Stable/highest-score selection requires --task-estimator; use --task-context-mode handover for a fixed handover snapshot')
+    evaluation_protocol = dict(physics_backend=args.physics_backend,
+        warp_device=args.warp_device if args.physics_backend.startswith('warp') else None,
+        warp_contact_capacity=args.warp_contact_capacity if args.physics_backend.startswith('warp') else None,
+        warp_constraint_capacity=args.warp_constraint_capacity if args.physics_backend.startswith('warp') else None,
+        schema='align-libero-evaluation-v4', episode_selection=episode_selection,
         replay_filters_policy_episodes=False,
         stop_on_task_success=True,
-        task_snapshot_selection=('highest_decoder_score' if peak_selection else
+        task_snapshot_selection=(('stable_decoder_evidence' if args.task_context_mode == 'stable' else 'highest_decoder_score') if peak_selection else
             'handover' if any(row['context_mode']=='handover' for row in preflight_episodes) else 'dynamic'),
         checkpoint_sha256=file_hash(args.checkpoint) if args.policy_type == 'align' else None,
         cameras=args.cameras, task_context_mode=args.task_context_mode,
@@ -1469,6 +1592,9 @@ def main(argv=None):
         replay_check='task predicate + mean and initial pre-action EEF error',
         replay_position_tolerance=args.replay_position_tolerance,
         initial_state='demonstration state when present; otherwise paired captured seeded reset',
+        expert_action_space=expert_action_space,
+        expert_data=(dict(path=args.expert_data, sha256=file_hash(args.expert_data), source=expert_source_meta)
+                     if args.expert_data else None),
         initial_states_sha256=file_hash(args.initial_states) if args.initial_states else None,
         task_estimator=(dict(path=args.task_estimator,sha256=file_hash(args.task_estimator),
             context_fingerprint=task_estimator.metadata['context_fingerprint'],
@@ -1613,9 +1739,9 @@ def main(argv=None):
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
     for ep_idx, ep_key in enumerate(episodes):
-        traj = load_trajectory(args.data, ep_key, args.cameras)
+        traj = load_trajectory(expert_path, ep_key, args.cameras)
         if traj is None:
-            continue
+            raise ValueError(f'{ep_key}: cannot load expert trajectory from {expert_path}')
         # Find a matching LIBERO task
         task_name = traj.get("text", ep_key)
         if task_list and task_name not in task_list:
@@ -1635,6 +1761,11 @@ def main(argv=None):
 
         episode_seed = episode_random_seed(args.seed,ep_key)
         seed_episode(episode_seed)
+        if args.physics_backend == 'warp':
+            from eval.warp_backend import enable_robosuite_warp
+            enable_robosuite_warp(device=args.warp_device,
+                                  nconmax=args.warp_contact_capacity,
+                                  njmax=args.warp_constraint_capacity)
         try:
             if OffScreenRenderEnv is None:
                 raise ImportError("OffScreenRenderEnv not available")
@@ -1650,6 +1781,12 @@ def main(argv=None):
             )
         except Exception as e:
             raise RuntimeError(f'{ep_key}: failed to create LIBERO environment') from e
+
+        if args.physics_backend == 'warp-resident':
+            from eval.warp_vector_env import WarpLiberoEnv
+            env = WarpLiberoEnv(env, device=args.warp_device,
+                               nconmax=args.warp_contact_capacity,
+                               njmax=args.warp_constraint_capacity)
 
         # Pair both runs from exactly the same simulator state. A seeded reset
         # without a recorded state is explicitly not claimed to be the original demo.
@@ -1676,6 +1813,7 @@ def main(argv=None):
                 rotation_convention=args.rotation_convention,
                 initial_sim_state=initial_sim_state,
                 record_frames=args.save_video,
+                expert_action_space=expert_action_space,
             )
         t_replay = time.time() - t0
         replay_check = assess_expert_replay(replay_result, args.replay_position_tolerance)
@@ -1746,6 +1884,7 @@ def main(argv=None):
             actual_task_name=task_name,
             task_context_oracle=(task_oracle_bank.episode(ep_key,task_name,args.oracle_task_mode)
                                  if task_oracle_bank is not None else None),
+            expert_action_space=expert_action_space,
         )
         if ep_timing_log is not None:
             all_timing_logs.append({"episode": ep_key, "timing": ep_timing_log})
@@ -1774,7 +1913,7 @@ def main(argv=None):
             if selected['strategy'].startswith('oracle_'):
                 print(f'    PRIVILEGED task oracle: {selected["strategy"]}, replaced={selected["replaced"]}, source={selected["source_step"]}')
             else:
-                print(f'    Highest-score task snapshot: observation {selected["selected_step"]}, '
+                print(f'    Selected task snapshot: observation {selected["selected_step"]}, '
                       f'score={selected["selected_score"]}, records={len(selected["updates"])}')
         if model_result['task_estimation'] is not None:
             task_summary = model_result['task_estimation']
@@ -1789,7 +1928,7 @@ def main(argv=None):
         # Diagnostic: action magnitude comparison
         mag_model = model_result.get("action_magnitude_model", 0.0)
         mag_dataset = model_result.get("action_magnitude_dataset", 0.0)
-        if mag_dataset > 0:
+        if mag_dataset is not None and mag_dataset > 0:
             scale_ratio = mag_model / mag_dataset
             print(f"    Action magnitudes: model={mag_model:.4f}  "
                   f"dataset={mag_dataset:.4f}  ratio={scale_ratio:.3f}")

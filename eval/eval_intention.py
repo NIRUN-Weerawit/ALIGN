@@ -140,6 +140,7 @@ def load_intention_model(
         task_context_bag_text=cfg.get("task_context_bag_text", False),
         action_backbone=cfg.get("action_backbone", "unet"),
         transformer_layers=cfg.get("transformer_layers", 4),
+        transformer_two_block_loop=cfg.get("transformer_two_block_loop", False),
         transformer_heads=cfg.get("transformer_heads", 8),
         head_d_model=cfg["head_d_model"],
         head_nhead=cfg["head_nhead"],

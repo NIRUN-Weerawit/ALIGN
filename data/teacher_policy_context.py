@@ -88,3 +88,33 @@ def policy_context_sequence(model, patches, cls, states, lengths, ticks, batch):
         payload = replace_task_tokens(payload, batch['teacher_task_tokens'],
             model.task_context.config['encoder_config']['tokens'])
     return payload
+
+
+def load_evaluation_teacher_tokens(root, config, episodes):
+    """Load the exact episode teacher vectors used by a teacher-trained policy."""
+    root = Path(root)
+    expected = config.get('task_context_teacher_provenance')
+    if config.get('task_context_source') != 'teacher' or not expected:
+        raise ValueError('Teacher evaluation requires a teacher-conditioned checkpoint with provenance')
+    manifest_path = root / 'manifest.json'
+    if file_hash(manifest_path) != expected['manifest_sha256']:
+        raise ValueError('Teacher evaluation manifest differs from policy training')
+    manifest = json.loads(manifest_path.read_text())
+    for key in ('teacher_sha256', 'target_manifest_sha256', 'shape'):
+        if manifest[key] != expected[key]:
+            raise ValueError(f'Teacher evaluation provenance differs: {key}')
+    partition = expected['validation_partition']
+    path = root / f'{partition}.npz'
+    if file_hash(path) != expected['splits'][partition]['sha256']:
+        raise ValueError('Teacher evaluation token archive differs from policy training')
+    with np.load(path, allow_pickle=False) as values:
+        keys = values['keys'].astype(str).tolist()
+        tokens = values['task_tokens'].astype(np.float32)
+    if len(keys) != len(set(keys)) or tokens.shape != (len(keys), *manifest['shape']) or not np.isfinite(tokens).all():
+        raise ValueError('Invalid episode teacher token archive')
+    bank = dict(zip(keys, tokens))
+    if not set(episodes) <= set(bank):
+        raise ValueError('Teacher tokens missing selected held-out episodes')
+    return bank, dict(source='episode teacher task tokens', privileged=True,
+                      manifest_sha256=expected['manifest_sha256'], teacher_sha256=expected['teacher_sha256'],
+                      partition=partition, execution_source='causal student', supplied_from_step=0)

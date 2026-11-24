@@ -3,7 +3,8 @@ import numpy as np
 import pytest
 import torch
 
-from eval.task_token_counterfactual import AuditedTaskIntervention, PassiveEnvironmentAudit
+from eval.task_token_counterfactual import (AuditedTaskIntervention, PassiveEnvironmentAudit,
+                                          validate_intervention_timing)
 from models.task_context_policy import ContextDiffusionPolicyHead
 
 
@@ -58,6 +59,39 @@ def test_passive_environment_does_not_refresh_or_replace_camera_observations():
     assert wrapper.step(np.zeros(7))[0] is obs
     assert len(wrapper.steps)==1
     assert len(wrapper.initial['cameras'])==2
+
+
+@pytest.mark.parametrize('window', [1, 4])
+def test_autonomous_correct_task_tokens_apply_to_first_action_and_remain_fixed(window):
+    torch.manual_seed(7)
+    head=ContextDiffusionPolicyHead(cond_dim=6,action_dim=7,hidden_dim=16,time_dim=8,
+        chunk_size=4,context_tokens=2,context_dim=3)
+    visual,state=torch.randn(1,window,4),torch.randn(1,window,2)
+    donor=np.ones((2,3),dtype=np.float32)
+    original=head._build_per_step_cond
+    with AuditedTaskIntervention(head,'same_task',0,42,None,donor) as hook:
+        for _ in range(3):
+            payload=torch.randn(1,3,3)
+            before=payload.clone()
+            condition=head._build_per_step_cond(visual,state,payload)
+            expected=payload.clone();expected[:,:-1]=torch.from_numpy(donor)
+            assert torch.equal(condition,original(visual,state,expected))
+            assert torch.equal(payload,before)
+            np.testing.assert_array_equal(hook.task_supplied[-1],donor)
+            np.testing.assert_array_equal(hook.execution[-1],payload[0,-1].numpy())
+
+
+def test_autonomous_timing_requires_explicit_gt_job_and_zero_prefix():
+    job=dict(autonomous=True,arm='same_task')
+    validate_intervention_timing(job,0,'dynamic',1)
+    for switch,mode,horizon in ((.4,'dynamic',1),(0,'handover',1),(0,'dynamic',2)):
+        with pytest.raises(ValueError):
+            validate_intervention_timing(job,switch,mode,horizon)
+    with pytest.raises(ValueError):
+        validate_intervention_timing(dict(autonomous=True,arm='normal'),0,'dynamic',1)
+    validate_intervention_timing(dict(arm='same_task'),.4,'handover',1)
+    with pytest.raises(ValueError):
+        validate_intervention_timing(dict(arm='same_task'),0,'dynamic',1)
 
 
 def test_alternative_goal_uses_existing_scene_without_changing_original_goal():

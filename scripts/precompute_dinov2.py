@@ -120,9 +120,10 @@ def main():
 
     device = torch.device(args.device)
     V = len(args.cameras)
-    # Match train_intention.py's vision settings. Precision is kept at FP32.
+    # Match strict-FP32 context/inference features, not only FP32 storage.
+    # TF32 changes backbone features despite an output dtype of float32.
     torch.backends.cudnn.enabled = False
-    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cuda.matmul.allow_tf32 = False
 
     # Discover episodes and check capacity before writing a large FP32 cache.
     with h5py.File(src_path, "r") as src:
@@ -209,6 +210,7 @@ def main():
         "cameras": args.cameras,
         "source": str(src_path.resolve()),
         "dtype": "float32",
+        "matmul_tf32": False,
     }
     # Write index.json
     index_path = dst_dir / "index.json"

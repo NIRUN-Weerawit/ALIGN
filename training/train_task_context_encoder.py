@@ -166,8 +166,10 @@ def main():
         raise ValueError("Teacher changed after prefix caching")
     teacher, _ = load_teacher(a.teacher, device)
     teacher.requires_grad_(False).eval()
-    model = TaskContextEncoder(width=train.manifest["width"], tokens=train.manifest["shape"][0],
-        token_dim=train.manifest["shape"][1], visual_width=train.manifest["visual_width"], history=a.history, window=a.window).to(device)
+    tokens, token_dim = train.manifest["shape"]
+    # Downstream policies concatenate task and execution tokens on one axis.
+    model = TaskContextEncoder(width=train.manifest["width"], tokens=tokens,
+        token_dim=token_dim, execution_dim=token_dim, visual_width=train.manifest["visual_width"], history=a.history, window=a.window).to(device)
     with torch.no_grad():
         model.latent_mean.copy_(torch.from_numpy(train.norm["latent_mean"]))
         model.latent_std.copy_(torch.from_numpy(train.norm["latent_std"]))

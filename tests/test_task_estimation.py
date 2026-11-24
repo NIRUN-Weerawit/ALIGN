@@ -173,3 +173,20 @@ def test_peak_selection_provenance_is_saved_per_observation(tmp_path):
     with np.load(tmp_path/'selected.npz',allow_pickle=False) as f:
         np.testing.assert_array_equal(f['snapshot_steps'],[0,1,1])
         assert np.all(np.diff(f['snapshot_scores'])>=0)
+
+
+def test_stable_snapshot_rejects_spike_but_recovers_from_confident_wrong_start():
+    from eval.task_estimation import StableTaskSnapshot
+    probabilities=np.array([[.99,.01]]+[[.01,.99]]*20)
+    estimator=SimpleNamespace(task_names=['A','B'],probabilities=lambda x:probabilities[np.asarray(x)[:,0,0].astype(int)])
+    selector=StableTaskSnapshot(estimator)
+    for step in range(21):
+        tokens=np.full((1,4,2),step,dtype='f4')
+        selected,record=selector.observe(step,tokens)
+        if step==1:assert not record['updated'] and selected[0,0,0]==0
+        tokens[:]=-1
+    assert selector.selected_group==1
+    assert selector.selected_step>1
+    assert selector.tokens[0,0,0]>=0
+    assert selector.summary()['ground_truth_used'] is False
+    assert StableTaskSnapshot(estimator).tokens is None

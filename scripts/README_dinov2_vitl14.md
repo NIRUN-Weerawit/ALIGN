@@ -90,3 +90,9 @@ evaluation restores these fields. Legacy checkpoints missing the fields use
 ViT-B/14 and 768. To start another legacy-B training run, explicitly supply
 `--vision-backbone dinov2_vitb14 --raw-dim 768` and the original B cache/context.
 Training resume checks reject a change of backbone or feature width.
+
+Cache generation uses strict FP32 matrix multiplication (TF32 disabled), matching
+the context/inference path, and records `matmul_tf32: false` in its metadata.
+FP32 file storage alone does not guarantee this precision. Existing caches are
+not rewritten; regenerate caches made with TF32 when strict raw-feature parity
+is required. A real ViT-L smoke on 2026-10-28 identified this distinction.
