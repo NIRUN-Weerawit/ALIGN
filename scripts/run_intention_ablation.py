@@ -375,6 +375,7 @@ def evaluate_existing(out):
             policy_temporal_width=config.get('policy_temporal_width',128),
             policy_temporal_layers=config.get('policy_temporal_layers',1),
             task_context_bag_text=config.get("task_context_bag_text", False),
+            task_context_strip_tokens=config.get("task_context_strip_tokens", False),
             action_backbone=config.get("action_backbone", "unet"),
             transformer_layers=config.get("transformer_layers", 4),
             transformer_heads=config.get("transformer_heads", 8),
@@ -577,7 +578,7 @@ def parse_args(argv=None):
     parser.add_argument("--chunk-size", type=int, default=8)
     parser.add_argument("--segment-length", type=int, default=20)
     parser.add_argument("--variants", nargs="+", default=["no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory"])
-    parser.add_argument("--worker-variant", choices=["no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory", "plain_history", 'context_history', 'context_no_memory', 'context_memory', 'context_scratch_no_memory', 'context_scratch_memory'],
+    parser.add_argument("--worker-variant", choices=["no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory", "plain_history", 'context_history', 'context_no_memory', 'context_memory', 'context_scratch_no_memory', 'context_scratch_memory', 'baseline_no_memory', 'baseline_memory'],
                         help="Train only this variant, retaining the ordered common initialization.")
     parser.add_argument("--gpu-memory-fraction", type=float, default=0.40)
     add_future_arguments(parser)
@@ -609,10 +610,18 @@ def parse_args(argv=None):
     try:resolve_context_manifest(args)
     except ValueError as error:parser.error(str(error))
     allowed = {'no_intent_no_memory','intent_no_memory','no_intent_memory','intent_memory','plain_history',
-        'context_history','context_no_memory','context_memory','context_scratch_no_memory','context_scratch_memory'}
+        'context_history','context_no_memory','context_memory','context_scratch_no_memory','context_scratch_memory',
+        'baseline_no_memory','baseline_memory'}
     if any(v not in allowed for v in args.variants):
         parser.error('Unknown ablation variant')
-    context_variants = [v for v in args.variants if v.startswith('context_')]
+    # baseline_* = context_* without task/execution tokens; it still needs the
+    # observer's per-frame summary and the policy temporal Mamba.
+    context_variants = [v for v in args.variants if v.startswith(('context_', 'baseline_'))]
+    if any(v.startswith('baseline_') for v in args.variants) and (not args.policy_temporal_mamba
+            or args.task_context_fusion != 'aci' or args.task_context_bag_text or args.task_context_trainable
+            or args.task_context_source != 'student'):
+        parser.error('baseline_* variants require --policy-temporal-mamba, --task-context-fusion aci, '
+                     'a frozen student observer and no bag text')
     from data.task_context_policy_dataset import validate_policy_temporal_arguments
     try:validate_policy_temporal_arguments(args)
     except ValueError as error:parser.error(str(error))
@@ -866,12 +875,14 @@ def main(argv=None):
     shared_initialization = {}
     for name in args.variants:
         if name not in {"no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory", "plain_history",
-                        'context_history','context_no_memory','context_memory','context_scratch_no_memory','context_scratch_memory'}:
+                        'context_history','context_no_memory','context_memory','context_scratch_no_memory','context_scratch_memory',
+                        'baseline_no_memory','baseline_memory'}:
             raise ValueError(name)
         intent = name.startswith("intent_")
         memory = name.endswith("_memory") and not name.endswith("no_memory")
         full_history = name in ("plain_history", "context_history")
-        context = name.startswith('context_')
+        stripped = name.startswith('baseline_')
+        context = name.startswith('context_') or stripped
         scratch = name.startswith('context_scratch_')
         variant_history_size = args.plain_history_size if full_history else args.history_size
         # Context encoders must scan every real observation, including frames
@@ -897,6 +908,7 @@ def main(argv=None):
             num_cameras=len(args.cameras), compressed_dim=args.compressed_dim,
             head_type=args.head_type, head_history_mode="full" if full_history else "mean",
             task_context_bag_text=args.task_context_bag_text,
+            task_context_strip_tokens=stripped,
             action_backbone=args.action_backbone,
             transformer_layers=args.transformer_layers, transformer_heads=args.transformer_heads,
             head_d_model=args.head_d_model,

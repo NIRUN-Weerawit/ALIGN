@@ -297,3 +297,16 @@ class BagContextPolicyBranch(TaskContextPolicyBranch):
         cache.last_task=tokens[:,:-1].detach().clone()
         cache.recurrence.steps+=1
         return tokens,cache
+
+
+class StrippedContextPolicyBranch(BagContextPolicyBranch):
+    """No task or execution tokens: the ``baseline_*`` ablation of ``context_*``.
+
+    Keeps only the pretrained per-frame visual/state summary, which feeds the
+    independent policy temporal Mamba. The student encoder is removed. The
+    payload keeps its task + execution slots as zeros so the ACI head keeps
+    its layout; the head masks those slots out of attention.
+    """
+    def sequence_from_summaries(self, summaries, lengths):
+        ec = self.config['encoder_config']
+        return summaries.new_zeros(*summaries.shape[:2], ec['tokens'] + 1, ec['token_dim'])

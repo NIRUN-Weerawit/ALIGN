@@ -106,7 +106,8 @@ def context_policy_options(model):
         task_context_fusion_dim=getattr(model, 'task_context_fusion_dim', 128),
         policy_temporal_mamba=getattr(model, 'policy_temporal_mamba', False),
         policy_temporal_width=getattr(model, 'policy_temporal_width', 128),
-        policy_temporal_layers=getattr(model, 'policy_temporal_layers', 1))
+        policy_temporal_layers=getattr(model, 'policy_temporal_layers', 1),
+        task_context_strip_tokens=getattr(model, 'task_context_strip_tokens', False))
 
 
 def policy_parameter_groups(model, lr, task_context_lr=None, task_context_summary_lr=None):
@@ -165,5 +166,5 @@ def validate_policy_temporal_arguments(args):
         if not args.task_context_checkpoint or args.task_context_fusion != 'aci':
             raise ValueError('--policy-temporal-mamba requires ACI and a pretrained context observer')
         variants = getattr(args, 'variants', ['context_no_memory'])
-        if any(not v.startswith('context_') or 'scratch' in v for v in variants):
-            raise ValueError('Policy temporal Mamba requires pretrained context variants only')
+        if any(not v.startswith(('context_', 'baseline_')) or 'scratch' in v for v in variants):
+            raise ValueError('Policy temporal Mamba requires pretrained context (or baseline) variants only')

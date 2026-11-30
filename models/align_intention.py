@@ -80,6 +80,7 @@ class ALIGNIntentionModel(nn.Module):
         head_type: str = "diffusion",
         head_history_mode: str = "mean",
         task_context_bag_text: bool = False,
+        task_context_strip_tokens: bool = False,
         action_backbone: str = "unet",
         transformer_layers: int = 4,
         transformer_heads: int = 8,
@@ -197,14 +198,23 @@ class ALIGNIntentionModel(nn.Module):
         self.task_context_bag_text = task_context_bag_text
         if task_context_bag_text and (not use_text or text_encoder_type != 'bag' or task_context_source != 'student' or task_context_trainable):
             raise ValueError('Bag context requires bag text, student source, and no student fine-tuning')
+        self.task_context_strip_tokens = bool(task_context_strip_tokens)
+        if self.task_context_strip_tokens and (task_context_bag_text or task_context_source != 'student'
+                or task_context_trainable or task_context_initialization != 'pretrained'
+                or task_context_fusion != 'aci' or not policy_temporal_mamba
+                or not (task_context_checkpoint or task_context_config)):
+            raise ValueError('Stripped (baseline) context needs a frozen pretrained student observer, '
+                             'ACI fusion and the policy temporal Mamba, without bag text')
         self.task_context = None
         if task_context_checkpoint or task_context_config:
             if use_intent_tokens or (use_text and not task_context_bag_text) or intent_future_weight or head_type not in ('diffusion', 'flow_matching'):
                 raise ValueError('Task context replaces legacy intent/text and requires a diffusion or flow-matching head')
             if memory_intent_query:
                 raise ValueError('Task-context memory currently retrieves visual/state evidence only')
-            from models.task_context_policy import TaskContextPolicyBranch, BagContextPolicyBranch
-            context_class = BagContextPolicyBranch if task_context_bag_text else TaskContextPolicyBranch
+            from models.task_context_policy import (TaskContextPolicyBranch, BagContextPolicyBranch,
+                StrippedContextPolicyBranch)
+            context_class = (StrippedContextPolicyBranch if self.task_context_strip_tokens else
+                             BagContextPolicyBranch if task_context_bag_text else TaskContextPolicyBranch)
             # Loading a new branch must not perturb common visual/state initialization.
             with torch.random.fork_rng(devices=[]):
                 self.task_context = context_class(task_context_checkpoint, task_context_config,
@@ -458,7 +468,8 @@ class ALIGNIntentionModel(nn.Module):
                 from models.context_aci_head import ACIContextDiffusionPolicyHead, ACIContextFlowMatchingPolicyHead
                 head_class = ACIContextDiffusionPolicyHead if self.head_type == 'diffusion' else ACIContextFlowMatchingPolicyHead
                 context_options.update(state_dim=self.state_dim, visual_token_dim=self.compressed_dim,
-                    num_cameras=self.num_cameras, temporal_tokens=int(self.policy_temporal_mamba))
+                    num_cameras=self.num_cameras, temporal_tokens=int(self.policy_temporal_mamba),
+                    strip_task_context=self.task_context_strip_tokens)
             objective_options = (dict(num_inference_steps=10,
                 num_train_timesteps=self.diffusion_train_steps,
                 loss_repeats=self.diffusion_loss_repeats,

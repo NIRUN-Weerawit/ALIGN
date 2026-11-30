@@ -366,6 +366,7 @@ def build_model(args, num_cameras, device):
         mamba_expand=args.mamba_expand,
         head_type=args.head_type,
         task_context_bag_text=args.task_context_bag_text,
+        task_context_strip_tokens=getattr(args, 'task_context_strip_tokens', False),
         action_backbone=args.action_backbone, transformer_layers=args.transformer_layers, transformer_heads=args.transformer_heads,
         head_d_model=args.head_d_model,
         head_nhead=args.head_nhead,

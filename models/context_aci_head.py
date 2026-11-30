@@ -110,9 +110,12 @@ class ACIUNet1D(DiffusionPolicyUNet1D):
 class ACIConditioning:
     def __init__(self, *, cond_dim, state_dim, visual_token_dim, num_cameras,
                  context_tokens=4, context_dim=128, context_fusion='aci',
-                 context_fusion_dim=128, history_size=1, temporal_tokens=0, **kwargs):
+                 context_fusion_dim=128, history_size=1, temporal_tokens=0,
+                 strip_task_context=False, **kwargs):
         if context_fusion != 'aci' or history_size != 1:
             raise ValueError('ACI requires aci fusion and a single current observation')
+        if strip_task_context and temporal_tokens < 1:
+            raise ValueError('Stripping task/execution tokens requires a policy temporal token')
         if context_fusion_dim < 4 or context_fusion_dim % 4:
             raise ValueError('ACI attention width must be positive and divisible by four')
         visual_dim = cond_dim - state_dim
@@ -127,6 +130,7 @@ class ACIConditioning:
         self.state_dim, self.visual_dim = state_dim, visual_dim
         self.context_tokens, self.context_dim = context_tokens, context_dim
         self.context_count, self.temporal_tokens = context_count, temporal_tokens
+        self.strip_task_context = bool(strip_task_context)
         self.context_fusion, self.context_fusion_dim = context_fusion, context_fusion_dim
         self.unet = ACIUNet1D(state_dim=state_dim, visual_dim=visual_dim,
             visual_token_dim=visual_token_dim, num_cameras=num_cameras,
@@ -142,6 +146,10 @@ class ACIConditioning:
         if intent_emb is None or intent_emb.shape != (len(visual), self.context_count, self.context_dim):
             raise ValueError('ACI requires task tokens and one execution token')
         present = states.new_ones(len(states), 1, self.context_count)
+        if self.strip_task_context:
+            # Baseline: task and execution slots never enter attention; only
+            # the policy temporal token(s) remain as context.
+            present[..., :self.context_tokens + 1] = 0
         return torch.cat([states, intent_emb.flatten(1)[:, None], visual, present], -1)
 
     def remove_context(self, cond, *, task=False, execution=False, temporal=False):
