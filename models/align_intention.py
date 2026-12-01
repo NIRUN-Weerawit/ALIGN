@@ -201,10 +201,11 @@ class ALIGNIntentionModel(nn.Module):
         self.task_context_strip_tokens = bool(task_context_strip_tokens)
         if self.task_context_strip_tokens and (task_context_bag_text or task_context_source != 'student'
                 or task_context_trainable or task_context_initialization != 'pretrained'
-                or task_context_fusion != 'aci' or not policy_temporal_mamba
+                or task_context_fusion != 'aci'
                 or not (task_context_checkpoint or task_context_config)):
-            raise ValueError('Stripped (baseline) context needs a frozen pretrained student observer, '
-                             'ACI fusion and the policy temporal Mamba, without bag text')
+            # With policy_temporal_mamba: baseline_*. Without it: bc_* (no context at all).
+            raise ValueError('Stripped context needs a frozen pretrained student observer and ACI fusion, '
+                             'without bag text')
         self.task_context = None
         if task_context_checkpoint or task_context_config:
             if use_intent_tokens or (use_text and not task_context_bag_text) or intent_future_weight or head_type not in ('diffusion', 'flow_matching'):

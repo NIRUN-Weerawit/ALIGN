@@ -33,7 +33,9 @@ class ActionBlock(nn.Module):
         q, k, v = self.qkv(norm(0)).chunk(3, -1)
         x = x + self.self_out(self.attention(*[self.split(t) for t in (q,k,v)]))
         k, v, mask = kv
-        update = self.cross_out(self.attention(self.split(self.query(norm(1))), k, v, mask))
+        # All-masked rows (bc_* variants): unmask for the kernel, then gate to zero.
+        kernel_mask = None if mask is None else mask | ~mask.any(-1, keepdim=True)
+        update = self.cross_out(self.attention(self.split(self.query(norm(1))), k, v, kernel_mask))
         if mask is not None:
             update = update * mask.any(-1).reshape(len(x), 1, 1).to(update.dtype)
         x = x + update

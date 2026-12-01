@@ -578,7 +578,7 @@ def parse_args(argv=None):
     parser.add_argument("--chunk-size", type=int, default=8)
     parser.add_argument("--segment-length", type=int, default=20)
     parser.add_argument("--variants", nargs="+", default=["no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory"])
-    parser.add_argument("--worker-variant", choices=["no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory", "plain_history", 'context_history', 'context_no_memory', 'context_memory', 'context_scratch_no_memory', 'context_scratch_memory', 'baseline_no_memory', 'baseline_memory'],
+    parser.add_argument("--worker-variant", choices=["no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory", "plain_history", 'context_history', 'context_no_memory', 'context_memory', 'context_scratch_no_memory', 'context_scratch_memory', 'baseline_no_memory', 'baseline_memory', 'bc_no_memory', 'bc_memory'],
                         help="Train only this variant, retaining the ordered common initialization.")
     parser.add_argument("--gpu-memory-fraction", type=float, default=0.40)
     add_future_arguments(parser)
@@ -611,12 +611,17 @@ def parse_args(argv=None):
     except ValueError as error:parser.error(str(error))
     allowed = {'no_intent_no_memory','intent_no_memory','no_intent_memory','intent_memory','plain_history',
         'context_history','context_no_memory','context_memory','context_scratch_no_memory','context_scratch_memory',
-        'baseline_no_memory','baseline_memory'}
+        'baseline_no_memory','baseline_memory','bc_no_memory','bc_memory'}
     if any(v not in allowed for v in args.variants):
         parser.error('Unknown ablation variant')
     # baseline_* = context_* without task/execution tokens; it still needs the
     # observer's per-frame summary and the policy temporal Mamba.
-    context_variants = [v for v in args.variants if v.startswith(('context_', 'baseline_'))]
+    # bc_* = baseline_* without the policy temporal Mamba (no context at all),
+    # keeping the same ACI head; bc_memory consolidates on perceptual keys.
+    context_variants = [v for v in args.variants if v.startswith(('context_', 'baseline_', 'bc_'))]
+    if any(v.startswith('bc_') for v in args.variants) and (args.task_context_fusion != 'aci'
+            or args.task_context_bag_text or args.task_context_trainable or args.task_context_source != 'student'):
+        parser.error('bc_* variants require --task-context-fusion aci, a frozen student observer and no bag text')
     if any(v.startswith('baseline_') for v in args.variants) and (not args.policy_temporal_mamba
             or args.task_context_fusion != 'aci' or args.task_context_bag_text or args.task_context_trainable
             or args.task_context_source != 'student'):
@@ -876,12 +881,13 @@ def main(argv=None):
     for name in args.variants:
         if name not in {"no_intent_no_memory", "intent_no_memory", "no_intent_memory", "intent_memory", "plain_history",
                         'context_history','context_no_memory','context_memory','context_scratch_no_memory','context_scratch_memory',
-                        'baseline_no_memory','baseline_memory'}:
+                        'baseline_no_memory','baseline_memory','bc_no_memory','bc_memory'}:
             raise ValueError(name)
         intent = name.startswith("intent_")
         memory = name.endswith("_memory") and not name.endswith("no_memory")
         full_history = name in ("plain_history", "context_history")
-        stripped = name.startswith('baseline_')
+        bc = name.startswith('bc_')
+        stripped = name.startswith('baseline_') or bc
         context = name.startswith('context_') or stripped
         scratch = name.startswith('context_scratch_')
         variant_history_size = args.plain_history_size if full_history else args.history_size
@@ -935,10 +941,11 @@ def main(argv=None):
             task_context_initialization='scratch' if scratch else 'pretrained',
             task_context_fusion=args.task_context_fusion if context else 'additive',
             task_context_fusion_dim=args.task_context_fusion_dim,
-            memory_temporal_cognitive=args.memory_temporal_cognitive,
-            memory_consolidation_key=args.memory_consolidation_key,
+            # bc_* has no temporal stream: temporal-keyed memory falls back to perceptual keys.
+            memory_temporal_cognitive=args.memory_temporal_cognitive and not bc,
+            memory_consolidation_key='perceptual' if bc else args.memory_consolidation_key,
             memory_merge_timestamp=args.memory_merge_timestamp,
-            policy_temporal_mamba=args.policy_temporal_mamba,
+            policy_temporal_mamba=args.policy_temporal_mamba and not bc,
             policy_temporal_width=args.policy_temporal_width,
             policy_temporal_layers=args.policy_temporal_layers)
         # Cached training never uses the raw-image modules. Keep them off GPU.

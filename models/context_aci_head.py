@@ -29,8 +29,14 @@ class ActionContextAttention(nn.Module):
         q = self.query(self.norm(x.transpose(1, 2)))
         q = q + self.position(torch.arange(steps, device=x.device).float()).to(q.dtype)[None]
         q = q.reshape(batch, steps, 4, self.width // 4).transpose(1, 2)
+        kernel_mask = mask
+        if mask is not None:
+            # A row with every context slot masked (bc_* variants) has nothing to
+            # read. Unmask it for the kernel so no kernel sees an empty softmax;
+            # the gate below then discards that read exactly.
+            kernel_mask = mask | ~mask.any(-1, keepdim=True)
         with attention_backend(x.device):
-            read = F.scaled_dot_product_attention(q, key, value, attn_mask=mask, dropout_p=0.)
+            read = F.scaled_dot_product_attention(q, key, value, attn_mask=kernel_mask, dropout_p=0.)
         read = read.transpose(1, 2).reshape(batch, steps, self.width)
         update = self.output(read).transpose(1, 2)
         if mask is not None:
@@ -114,8 +120,6 @@ class ACIConditioning:
                  strip_task_context=False, **kwargs):
         if context_fusion != 'aci' or history_size != 1:
             raise ValueError('ACI requires aci fusion and a single current observation')
-        if strip_task_context and temporal_tokens < 1:
-            raise ValueError('Stripping task/execution tokens requires a policy temporal token')
         if context_fusion_dim < 4 or context_fusion_dim % 4:
             raise ValueError('ACI attention width must be positive and divisible by four')
         visual_dim = cond_dim - state_dim
@@ -147,8 +151,8 @@ class ACIConditioning:
             raise ValueError('ACI requires task tokens and one execution token')
         present = states.new_ones(len(states), 1, self.context_count)
         if self.strip_task_context:
-            # Baseline: task and execution slots never enter attention; only
-            # the policy temporal token(s) remain as context.
+            # baseline_*/bc_*: task and execution slots never enter attention;
+            # only the policy temporal token(s), if any, remain as context.
             present[..., :self.context_tokens + 1] = 0
         return torch.cat([states, intent_emb.flatten(1)[:, None], visual, present], -1)
 
