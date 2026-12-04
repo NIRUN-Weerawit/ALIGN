@@ -306,7 +306,7 @@ def atomic_json(path, value):
 
 def legacy_resume_defaults(previous):
     """Historical defaults shared by config restoration and compatibility checks."""
-    legacy_defaults = dict(task_context_bag_text=False, action_backbone="unet", transformer_layers=4, transformer_heads=8, task_context_summary_trainable=False, task_context_lr=None, task_context_summary_lr=None, memory_temporal_cognitive=False, memory_consolidation_key='perceptual', memory_merge_timestamp='mean', max_val_batches=0, gripper_state_source="legacy_zero", gripper_transition_fraction=0.0, cameras=["image", "wrist_image"], validation_fraction=0.1,
+    legacy_defaults = dict(task_context_bag_text=False, action_backbone="unet", transformer_layers=4, transformer_heads=8, transformer_two_block_loop=False, task_context_summary_trainable=False, task_context_lr=None, task_context_summary_lr=None, memory_temporal_cognitive=False, memory_consolidation_key='perceptual', memory_merge_timestamp='mean', max_val_batches=0, gripper_state_source="legacy_zero", gripper_transition_fraction=0.0, cameras=["image", "wrist_image"], validation_fraction=0.1,
                            plain_history_size=4,
                            weight_decay=1e-4, grad_clip=1.0, mamba_output_dim=128,
                            mamba_d_state=16, mamba_d_conv=4, mamba_expand=2, temporal_sampling="crop",supervision_points=16,
@@ -422,6 +422,7 @@ def evaluate_existing(out):
             task_context_strip_tokens=config.get("task_context_strip_tokens", False),
             action_backbone=config.get("action_backbone", "unet"),
             transformer_layers=config.get("transformer_layers", 4),
+            transformer_two_block_loop=config.get("transformer_two_block_loop", False),
             transformer_heads=config.get("transformer_heads", 8),
             head_d_model=config["head_d_model"], use_intent_tokens=config["use_intent_tokens"],
             use_text=config.get("use_text",False),text_dim=config.get("text_dim",256),
@@ -598,6 +599,8 @@ def parse_args(argv=None):
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--action-backbone", choices=["unet", "transformer"], default="unet")
     parser.add_argument("--transformer-layers", type=int, default=4)
+    parser.add_argument("--transformer-two-block-loop", action="store_true",
+                        help="Reuse two alternating blocks across the configured transformer depth.")
     parser.add_argument("--transformer-heads", type=int, default=8)
     parser.add_argument("--head-type", choices=["diffusion", "flow_matching"], default="diffusion")
     parser.add_argument("--use-task-text", action="store_true", help="Condition the generative head on the recorded task instruction")
@@ -724,6 +727,8 @@ def parse_args(argv=None):
             parser.error("History variants require diffusion or flow matching")
         if args.temporal_sampling != "episode":
             parser.error("History variants require episode sampling for causal start padding")
+    if args.transformer_two_block_loop and (args.action_backbone != "transformer" or args.transformer_layers % 2):
+        parser.error("--transformer-two-block-loop requires the transformer backbone and an even layer count")
     if args.action_backbone == "transformer" and (args.transformer_heads < 1 or args.transformer_layers < 2 or args.head_d_model % args.transformer_heads):
         parser.error("Transformer needs at least two layers and a positive head count dividing head-d-model")
     if args.chunk_size < (4 if args.action_backbone == "unet" else 1):
@@ -869,7 +874,7 @@ def main(argv=None):
         for key in (*LEGACY_FLOW_DEFAULTS, "text_encoder_type","text_model_name","text_model_revision","text_max_length","vision_backbone","raw_dim","intent_future_weight","intent_future_horizons","intent_future_hidden_dim","freeze_intent_backbone",
                     "gripper_state_source", "gripper_transition_fraction", "max_steps", "max_val_batches", "history_size", "plain_history_size", "chunk_size", "segment_length", "batch_size",
                     "seed", "variants", "data", "cache", "cameras", "validation_fraction", "lr",
-                    "weight_decay", "grad_clip", "head_type", "task_context_bag_text", "action_backbone", "transformer_layers", "transformer_heads", "state_dim", "compressed_dim",
+                    "weight_decay", "grad_clip", "head_type", "task_context_bag_text", "action_backbone", "transformer_layers", "transformer_heads", "transformer_two_block_loop", "state_dim", "compressed_dim",
                     "head_d_model", "mamba_output_dim", "mamba_d_state", "mamba_d_conv", "mamba_expand",
                     "use_task_text", "text_dim", "text_vocab", "task_context_fusion", "task_context_fusion_dim",
                     "intent_dim", "num_intent_tokens", "memory_bank_len", "gripper_loss_weight", "gripper_threshold",
@@ -978,6 +983,7 @@ def main(argv=None):
             task_context_strip_tokens=stripped,
             action_backbone=args.action_backbone,
             transformer_layers=args.transformer_layers, transformer_heads=args.transformer_heads,
+            transformer_two_block_loop=args.transformer_two_block_loop,
             head_d_model=args.head_d_model,
             mamba_d_state=args.mamba_d_state, mamba_d_conv=args.mamba_d_conv, mamba_expand=args.mamba_expand,
             use_intent_tokens=intent, num_intent_tokens=args.num_intent_tokens, intent_dim=args.intent_dim,
