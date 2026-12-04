@@ -555,7 +555,7 @@ def parse_args(argv=None):
     parser.add_argument("--diffusion-train-steps",type=int,default=100)
     parser.add_argument("--diffusion-loss-repeats",type=int,default=4)
     parser.add_argument("--warm-start",type=Path,help="Existing four-variant run; copy matching parameters, retain fresh diffusion schedule")
-    parser.add_argument('--save-all-checkpoints', action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument('--save-all-checkpoints', action=argparse.BooleanOptionalAction, default=False,
                         help='Save independent metric winners and a lightweight last model, alongside selected best and training recovery')
     parser.add_argument("--keep-epoch-checkpoints",action=argparse.BooleanOptionalAction,default=False)
     parser.add_argument("--checkpoint-staging-dir",default=None,help="Fast local checkpoint directory; mirror immutable files to output asynchronously. Resume prefers the highest saved epoch from local/output checkpoints.")

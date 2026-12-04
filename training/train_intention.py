@@ -1659,7 +1659,7 @@ def parse_args():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     add_future_arguments(parser)
     from data.task_context_policy_dataset import add_context_policy_arguments
-    parser.add_argument('--save-all-checkpoints', action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument('--save-all-checkpoints', action=argparse.BooleanOptionalAction, default=False,
                         help='Save independent metric winners and a lightweight last model, alongside selected best and training recovery')
     add_context_policy_arguments(parser)
     from models.vision_config import add_vision_arguments, feature_width
