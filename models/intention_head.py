@@ -30,15 +30,21 @@ from models.attention_backend import attention_backend as _diffusion_attention_b
 
 
 def _valid_loss_samples(actions_target, cond, sample_mask):
-    """Exclude padded samples before noise generation and loss reduction."""
+    """Exclude padded samples before noise generation and loss reduction.
+
+    Returns the kept rows and their indices. A host mask selects them without
+    waiting for CUDA; a device mask costs one nonzero() read instead of several.
+    """
     if sample_mask is None:
-        return actions_target, cond
-    sample_mask = sample_mask.to(device=actions_target.device, dtype=torch.bool)
+        return actions_target, cond, None
+    sample_mask = sample_mask.to(dtype=torch.bool)
     if sample_mask.shape != (actions_target.shape[0],):
         raise ValueError("sample_mask must have shape (batch_size,)")
-    if not sample_mask.any():
+    index = sample_mask.nonzero().squeeze(1)
+    if not index.numel():
         raise ValueError("loss requires at least one valid sample")
-    return actions_target[sample_mask], cond[sample_mask]
+    index = index.to(actions_target.device, non_blocking=True)
+    return actions_target.index_select(0, index), cond.index_select(0, index), index
 
 
 # ================================================================
@@ -681,10 +687,10 @@ class DiffusionPolicyHead(nn.Module):
             dim_weights: (action_dim,) optional per-dimension loss weights.
                          Defaults to equal weights, including gripper.
         """
-        actions_target, cond = _valid_loss_samples(actions_target, cond, sample_mask)
+        actions_target, cond, index = _valid_loss_samples(actions_target, cond, sample_mask)
         visual_kwargs = {}
         if visual_context is not None:
-            if sample_mask is not None:visual_context = visual_context[sample_mask.to(device=visual_context.device,dtype=torch.bool)]
+            if index is not None:visual_context = visual_context.index_select(0, index.to(visual_context.device))
             # Identical context across noise draws: project once, then repeat
             # K/V without detaching so every draw still trains the visual path.
             visual_kwargs = {'visual_kv':tuple(value.repeat(self.loss_repeats,1,1,1)
@@ -696,7 +702,7 @@ class DiffusionPolicyHead(nn.Module):
 
         # Train only noisy timesteps. Legacy checkpoints have a zero-signal
         # terminal buffer: exclude that singular endpoint when resuming them.
-        last = int(torch.where(self.alpha_bar > 1e-8)[0][-1])
+        last = self._schedule_bounds()[0]
         t_indices = torch.randint(1, last + 1, (B,), device=device)
         alpha_bar_t = self.alpha_bar[t_indices][:, None, None]
         sigma_t = self.sigma[t_indices][:, None, None]
@@ -721,6 +727,20 @@ class DiffusionPolicyHead(nn.Module):
                 self.sigma = self.sigma.new_empty(n+1)
         return super()._load_from_state_dict(state_dict,prefix,*args,**kwargs)
 
+    def _schedule_bounds(self):
+        """(last noisy, first clean-ish) schedule indices, read from the buffer
+        once rather than with two CUDA syncs per loss/sample call. Recomputed
+        whenever alpha_bar is replaced (load, .to) or modified in place."""
+        alpha = self.alpha_bar
+        cache = self.__dict__.get('_bounds_cache')
+        if alpha.is_inference() or cache is None or cache[0] is not alpha or cache[1] != alpha._version:
+            bounds = (int(torch.where(alpha > 1e-8)[0][-1]), 1 if float(alpha[0]) == 1.0 else 0)
+            if alpha.is_inference():
+                return bounds
+            # Holding alpha keeps its identity from being reused by a new buffer.
+            cache = self.__dict__['_bounds_cache'] = (alpha, alpha._version, bounds)
+        return cache[2]
+
     def sampling_timesteps(self, num_steps=None):
         """Cover the full usable noise schedule, regardless of action horizon.
 
@@ -728,8 +748,7 @@ class DiffusionPolicyHead(nn.Module):
         endpoint cannot be inverted: use the largest finite timestep and retain
         their slightly noisy index 0 as the last denoising timestep.
         """
-        last = int(torch.where(self.alpha_bar > 1e-8)[0][-1])
-        first = 1 if float(self.alpha_bar[0]) == 1.0 else 0
+        last, first = self._schedule_bounds()
         available = last - first + 1
         steps = self.num_inference_steps if num_steps is None else num_steps
         if not isinstance(steps, int) or not 1 <= steps <= available:
@@ -746,23 +765,26 @@ class DiffusionPolicyHead(nn.Module):
         with torch.autocast(device_type=cond.device.type,enabled=False):
             visual_kwargs = ({'visual_kv':self.unet.prepare_visual_context(visual_context.float())}
                              if visual_context is not None else {})
+        # Index the schedule with host ints: a CUDA 0-d index reads it back
+        # (one sync) at every lookup.
+        steps = timesteps.tolist()
         for j, index in enumerate(timesteps):
             t = index.expand(B)
             # Epsilon errors are amplified by 1/sqrt(alpha). Keep the
             # denoiser in FP32 even when conditioning was encoded under AMP.
             with torch.autocast(device_type=cond.device.type, enabled=False):
                 eps = self.predict_noise(x, t, cond.float(),**visual_kwargs).float()
-            alpha = self.alpha_bar[index].float()
-            previous = (self.alpha_bar[timesteps[j + 1]].float()
-                        if j + 1 < len(timesteps) else alpha.new_tensor(1.0))
-            x0 = (x - self.sigma[index].float() * eps) / alpha.sqrt()
+            alpha = self.alpha_bar[steps[j]].float()
+            previous = (self.alpha_bar[steps[j + 1]].float()
+                        if j + 1 < len(steps) else alpha.new_ones(()))
+            x0 = (x - self.sigma[steps[j]].float() * eps) / alpha.sqrt()
             if self.clip_denoised:
                 x0 = x0.clamp(-1.,1.)
                 if self.action_dim>=7:
                     x0[...,6] = x0[...,6].clamp(0.,1.)
                 # Clipping changes the clean estimate. Reconstruct its matching
                 # noise so x_t = sqrt(alpha_t)*x0 + sigma_t*eps still holds.
-                eps = (x-alpha.sqrt()*x0)/self.sigma[index].float().clamp_min(1e-12)
+                eps = (x-alpha.sqrt()*x0)/self.sigma[steps[j]].float().clamp_min(1e-12)
             x = previous.sqrt() * x0 + (1.0 - previous).sqrt() * eps
         return x
 
@@ -879,11 +901,11 @@ class FlowMatchingPolicyHead(nn.Module):
             cond: (B, K, cond_dim)
             dim_weights: (action_dim,) optional per-dimension loss weights.
         """
-        actions_target, cond = _valid_loss_samples(actions_target, cond, sample_mask)
+        actions_target, cond, index = _valid_loss_samples(actions_target, cond, sample_mask)
         visual_kwargs = {}
         if visual_context is not None:
-            if sample_mask is not None:
-                visual_context = visual_context[sample_mask.to(device=visual_context.device, dtype=torch.bool)]
+            if index is not None:
+                visual_context = visual_context.index_select(0, index.to(visual_context.device))
             # Project once; every independent noise draw still trains this path.
             visual_kwargs = {'visual_kv': tuple(value.repeat(self.loss_repeats, 1, 1, 1)
                 for value in self.unet.prepare_visual_context(visual_context))}

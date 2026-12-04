@@ -391,6 +391,12 @@ class ALIGNDataset(Dataset):
         view = mm[start:start + count]
         return np.array(view) if copy else view
 
+    def release_episode(self, ep_idx: int) -> None:
+        """Drop one cached feature mapping; in-flight views keep it alive."""
+        handles = getattr(self, "_dinov2_memmaps", None)
+        if handles is not None:
+            handles.pop(ep_idx, None)
+
     def _read_frames_dinov2_view(self, ep_idx: int, start: int, count: int) -> np.ndarray:
         """Read a read-only mmap slice for collators that copy into batch storage."""
         return self._read_frames_dinov2(ep_idx, start, count, copy=False)

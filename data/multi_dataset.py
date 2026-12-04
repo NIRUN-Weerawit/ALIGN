@@ -57,6 +57,10 @@ class MultiEpisodeDataset:
         dataset, local = self.locations[ep]
         return dataset._read_actions(local, start, length)
 
+    def release_episode(self, ep):
+        dataset, local = self.locations[ep]
+        dataset.release_episode(local)
+
     def close(self):
         for dataset in self.datasets:
             dataset.close()

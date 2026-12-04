@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+import torch
+
 from data.task_context_dataset import SCHEMA, json_hash, file_hash
 
 
@@ -17,13 +19,13 @@ def policy_episode_split(dataset, path, observer_metadata=None, allow_unbound_ma
         if set(declared) != {str(source.h5_path.resolve()) for source in dataset.datasets}:
             raise ValueError('Pretrained split sources differ from policy data sources')
         for source in dataset.datasets:
-            path = source.h5_path.resolve()
-            stat = path.stat()
-            record = declared[str(path)]
+            h5 = source.h5_path.resolve()
+            stat = h5.stat()
+            record = declared[str(h5)]
             if record['source_stat'] != dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns):
-                raise ValueError(f'Policy source changed since target preparation: {path}')
+                raise ValueError(f'Policy source changed since target preparation: {h5}')
             if record['cache_index_sha256'] != file_hash(source.dinov2_path / 'index.json'):
-                raise ValueError(f'Policy feature index differs from target preparation: {path}')
+                raise ValueError(f'Policy feature index differs from target preparation: {h5}')
     partitions = m['split']
     flat = [k for rows in partitions.values() for k in rows]
     if len(flat) != len(set(flat)) or set(flat) != set(dataset._episode_keys):
@@ -49,9 +51,21 @@ def policy_episode_split(dataset, path, observer_metadata=None, allow_unbound_ma
         train_episodes=partitions['train'], development_episodes=partitions['development'],
         confirmation_episodes=partitions['confirmation'], fps=m['fps'], cameras=m['cameras'])
     record['evaluation_partition'] = evaluation_partition
+    if isinstance(dataset, MultiEpisodeDataset):
+        record['sources'] = [str(source.h5_path.resolve()) for source in dataset.datasets]
     if override is not None:
         record['split_override'] = override
     return [mapping[k] for k in partitions['train']], [mapping[k] for k in partitions[evaluation_partition]], record
+
+
+def policy_split_matches(previous, current):
+    """Resume check; pre-fix multi-dataset records named the last HDF5 as path/sha256."""
+    if previous == current:
+        return True
+    if not isinstance(previous, dict) or not isinstance(current, dict) or 'sources' in previous or not current.get('sources'):
+        return False
+    rest = lambda r: {k:v for k,v in r.items() if k not in ('path', 'sha256', 'sources')}
+    return previous.get('path') == current['sources'][-1] and rest(previous) == rest(current)
 
 
 def add_context_policy_arguments(parser):

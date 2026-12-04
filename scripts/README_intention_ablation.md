@@ -58,7 +58,8 @@ Run `python scripts/run_intention_ablation.py --help` for every argument.
 |---|---|---:|
 | Epochs per model | `--epochs` | 80 |
 | Batch size | `--batch-size` | 2 |
-| Optimizer updates per epoch | `--max-steps` | 0: full loader |
+| Optimizer updates per epoch (legacy manifests: micro-batches) | `--max-steps` | 0: full loader |
+| Length-sort micro-batches inside each accumulation group and validation | `--length-sorted-micro-batches` | on (legacy resumes: off) |
 | Observation window / initial warmup | `--history-size` | 1 |
 | Training segment length | `--segment-length` | 20 |
 | Action chunk length | `--chunk-size` | 8 |
@@ -114,6 +115,14 @@ one variant, add `--worker-variant NAME`, or pass its subdirectory as `--output`
 the latter loads the common parent manifest and selects that variant automatically.
 The parent manifest is required because per-variant `config.json` contains derived
 settings that cannot safely replace the common run configuration.
+
+Manifests record `max_steps_unit`. New runs count `--max-steps` in optimizer
+steps (the loader advances `--max-steps` x `batch_size / micro_batch_size`
+micro-batches); manifests without the key keep counting micro-batches on resume. `--length-sorted-micro-batches` keeps each
+accumulation group's episodes and only orders them by length before splitting (no
+change when the micro-batch is the whole batch), and orders validation by (length, index). It is fixed per run: legacy manifests resume
+without it, and `--evaluate-existing` uses the same validation order. A resume also
+rejects a changed episode split or cached feature width.
 
 Attempts lacking an optimizer checkpoint are archived and restarted rather than
 pretending to resume exactly. Missing or unreadable manifests fail before training.

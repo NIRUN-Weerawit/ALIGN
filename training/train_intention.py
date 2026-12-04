@@ -426,6 +426,15 @@ def _pad_full_history(visual, states, history_size):
     return visual, states
 
 
+def _host_scalars(values):
+    """Read per-step device scalars once; each equals the old float(x.item())."""
+    tensors = [value for value in values if torch.is_tensor(value)]
+    if not tensors:
+        return values
+    host = iter(torch.stack([value.double() for value in tensors]).cpu().tolist())
+    return [next(host) if torch.is_tensor(value) else value for value in values]
+
+
 def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
     """V4 training epoch with sequential T-loop and persistent memory bank.
 
@@ -465,6 +474,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
 
     accumulation_steps = max(1, int(getattr(args, "gradient_accum_steps", 1)))
     group_valid_count = 0
+    shown_loss = None
     for step_index in pbar:
         data_wait_start = time.perf_counter()
         try:
@@ -479,9 +489,11 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
         chunk_size = args.chunk_size
 
         # Per-dimension weights; gripper has equal weight by default.
-        dim_weights = torch.ones(args.action_dim, device=device)
+        # Fill on the host: a Python scalar written into a CUDA tensor is a blocking copy.
+        dim_weights = torch.ones(args.action_dim)
         if args.action_dim >= 7:
             dim_weights[6] = getattr(args, "gripper_loss_weight", 1.0)
+        dim_weights = dim_weights.to(device, non_blocking=True)
 
         feature_event = stage_start()
         transfer_event = stage_start() if getattr(args, 'profile_data_stages', False) else None
@@ -497,6 +509,10 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
         # would serialize the GPU with the host once or twice per window.
         seg_lens_cpu = torch.as_tensor(batch["segment_len"])  # (B,)
         seg_lens = seg_lens_cpu.to(device, non_blocking=True)
+        # One async copy per micro-batch; a blocking per-window .to(device)
+        # would wait for all queued kernels before every memory write.
+        obs_ticks = (torch.as_tensor(batch["observation_timesteps"]).to(device, non_blocking=True)
+                     if "observation_timesteps" in batch else None)
         # print(f"seg_lens: {seg_lens}")
         # Reset memory bank at start of segment
         if model.use_memory_bank:
@@ -573,7 +589,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
         # z_v_all_stacked = z_v_mod_all.reshape(B_seg, S, N_tok * comp_dim)  # (B, S, V*P*comp_dim)
         # print(f"reshapedshapes: z_v_all: {z_v_all_stacked.shape}")
 
-        total_loss = torch.tensor(0.0, device=device)
+        total_loss = torch.zeros((), device=device)
         if step_index % accumulation_steps == 0:
             optimizer.zero_grad(set_to_none=True)
             group_valid_count = 0
@@ -614,7 +630,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
             intent_sequence = None
             intent_event = stage_start()
             if num_windows > 0 and getattr(model, 'task_context', None) is not None:
-                ticks = torch.as_tensor(batch['observation_timesteps'], device=device)
+                ticks = obs_ticks if obs_ticks is not None else batch['observation_timesteps']
                 from data.teacher_policy_context import policy_context_sequence
                 intent_sequence = policy_context_sequence(model, z_v_all, z_v_CLS_all, states_seg, seg_lens, ticks, batch)
             elif num_windows > 0 and getattr(model, "intention_encoder", None) is not None:
@@ -651,7 +667,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
                             p_context = z_v_mod_all[:,current_t].flatten(1)
                             c_context = intent_sequence[:,current_t] if intent_sequence is not None else None
                             observed = current_t < seg_lens
-                            timestamp = batch["observation_timesteps"][:,current_t].to(device)
+                            timestamp = obs_ticks[:,current_t]
                             with (torch.no_grad() if getattr(model.memory_module,"detach_writes",False) else nullcontext()):
                                 if hasattr(model.memory_module,"observe_only"):
                                     model.memory_module.observe_only(p_context,z_s_all[:,current_t],model.memory_cognitive_input(c_context),observed,timestamp)
@@ -663,7 +679,9 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
                     # No valid samples in this window, skip
                     continue
                 valid_count = int(valid_mask_cpu.sum())
-                valid_mask = valid_mask_cpu.to(device, non_blocking=True)
+                # Host-built row indices: CUDA boolean-mask indexing calls
+                # nonzero() and waits for the GPU at every supervised window.
+                valid_idx = valid_mask_cpu.nonzero().squeeze(1).to(device, non_blocking=True)
 
                 z_v_win = z_v_mod_all[:, history_start:history_end]  # (B, H_actual, V*P, comp_dim)
                 z_s_win = z_s_all[:, history_start:history_end]  # (B, H_actual, state_dim)
@@ -685,7 +703,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
                         z_s_win, intent_emb, observed_mask=((current_t < seg_lens) &
                             (state_visibility[:,current_t] | visibility.reshape(B,S,V)[:,current_t].any(1))
                             if state_visibility is not None and visibility is not None else (current_t < seg_lens)),
-                        **({"timestamp":batch["observation_timesteps"][:,current_t].to(device)} if "observation_timesteps" in batch else {}),
+                        **({"timestamp":obs_ticks[:,current_t]} if obs_ticks is not None else {}),
                     )
                     stage_end("condition_and_memory_gpu_s", condition_event)
 
@@ -715,9 +733,9 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
                                       f"abs.mean: {actions_pred.detach().abs().mean().item()}")
                             assert actions_pred.shape == target.shape, f"actions_pred shape {actions_pred.shape} != target shape {target.shape}"
                         if batch_head_losses:
-                            pending_head_conds.append(cond[valid_mask])
-                            if visual_kwargs:pending_visual_contexts.append(visual_kwargs["visual_context"][valid_mask])
-                            pending_head_targets.append(target[valid_mask])
+                            pending_head_conds.append(cond.index_select(0, valid_idx))
+                            if visual_kwargs:pending_visual_contexts.append(visual_kwargs["visual_context"].index_select(0, valid_idx))
+                            pending_head_targets.append(target.index_select(0, valid_idx))
                             pending_head_count += valid_count
                             loss = None
                             if len(pending_head_conds) >= head_window_batch_size:
@@ -740,7 +758,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
                         else:
                             loss_event = stage_start()
                             loss = model.intention_head.loss(
-                                target, cond, dim_weights=dim_weights, sample_mask=valid_mask,
+                                target, cond, dim_weights=dim_weights, sample_mask=valid_mask_cpu,
                                 **visual_kwargs,
                             )
                             stage_end("diffusion_loss_gpu_s", loss_event)
@@ -753,7 +771,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
                         )
                         stage_end("head_condition_gpu_s", head_condition_event)
                         loss = F.mse_loss(actions_pred, target, reduction='none')
-                        loss = loss[valid_mask].mean()
+                        loss = loss.index_select(0, valid_idx).mean()
 
                 if loss is not None and args.skip_nan and not torch.isfinite(loss):
                     continue
@@ -807,13 +825,21 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
         stage_end("backward_optimizer_gpu_s", backward_event)
         stage_end("segment_gpu_s", segment_event)
 
-        avg_step_loss = float(action_loss.item()) if loss_accum else 0.0
-        losses.append(avg_step_loss)
-        actions_pred_list.append(actions_pred.detach().abs().mean().item() if actions_pred is not None else 0.0)
+        # Keep per-step scalars on device and read them at epoch end: an
+        # .item() here would stop the host from preparing the next batch.
+        losses.append(action_loss.detach() if loss_accum else 0.0)
+        actions_pred_list.append(actions_pred.detach().abs().mean() if actions_pred is not None else 0.0)
 
-        pbar.set_postfix(mse=f"{avg_step_loss:.5f}")
+        if loss_accum and not pbar.disable:
+            # Show the latest loss whose async host copy has already landed.
+            if shown_loss is not None and (shown_loss[1] is None or shown_loss[1].query()):
+                pbar.set_postfix(mse=f"{float(shown_loss[0]):.5f}")
+                shown_loss = None
+            if shown_loss is None:
+                shown_loss = (action_loss.detach().to("cpu", non_blocking=True), stage_start())
         del batch, frames_seg, z_v_all, z_v_CLS_all
 
+    losses, actions_pred_list = _host_scalars(losses), _host_scalars(actions_pred_list)
     avg_loss = global_mean(losses, device)
     avg_action = global_mean(actions_pred_list, device, empty=0.0)
     if device.type == "cuda":
@@ -1120,9 +1146,11 @@ def validate(model, loader, device, args):
         B_s = len(batch["segment_len"])
 
         # Per-dimension weights; gripper has equal weight by default.
-        dim_weights = torch.ones(args.action_dim, device=device)
+        # Fill on the host: a Python scalar written into a CUDA tensor is a blocking copy.
+        dim_weights = torch.ones(args.action_dim)
         if args.action_dim >= 7:
             dim_weights[6] = getattr(args, "gripper_loss_weight", 1.0)
+        dim_weights = dim_weights.to(device, non_blocking=True)
 
         frames_seg = torch.as_tensor(batch["frames_segment"]).to(device, non_blocking=True)  # (B, S, V, H, W, 3)
         states_seg = torch.as_tensor(batch["states_segment"]).to(device, dtype=torch.float32, non_blocking=True)  # (B, S, 7)
@@ -1133,6 +1161,8 @@ def validate(model, loader, device, args):
         # CUDA to ask whether it is empty would synchronize every T-loop step.
         seg_lens_cpu = torch.as_tensor(batch["segment_len"], dtype=torch.long)
         seg_lens = seg_lens_cpu.to(device, non_blocking=True)
+        obs_ticks = (torch.as_tensor(batch["observation_timesteps"]).to(device, non_blocking=True)
+                     if "observation_timesteps" in batch else None)
 
         # Reset memory bank at start of segment
         if model.use_memory_bank:
@@ -1220,7 +1250,7 @@ def validate(model, loader, device, args):
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             intent_sequence = None
             if num_windows > 0 and getattr(model, 'task_context', None) is not None:
-                ticks = torch.as_tensor(batch['observation_timesteps'], device=device)
+                ticks = obs_ticks if obs_ticks is not None else batch['observation_timesteps']
                 from data.teacher_policy_context import policy_context_sequence
                 intent_sequence = policy_context_sequence(model, z_v_all, z_v_CLS_all, states_seg, seg_lens, ticks, batch)
             elif num_windows > 0 and getattr(model, "intention_encoder", None) is not None:
@@ -1253,7 +1283,7 @@ def validate(model, loader, device, args):
                             p_context = z_v_mod_all[:,current_t].flatten(1)
                             c_context = intent_sequence[:,current_t] if intent_sequence is not None else None
                             observed = current_t < seg_lens
-                            timestamp = batch["observation_timesteps"][:,current_t].to(device)
+                            timestamp = obs_ticks[:,current_t]
                             with (torch.no_grad() if getattr(model.memory_module,"detach_writes",False) else nullcontext()):
                                 if hasattr(model.memory_module,"observe_only"):
                                     model.memory_module.observe_only(p_context,z_s_all[:,current_t],model.memory_cognitive_input(c_context),observed,timestamp)
@@ -1262,7 +1292,7 @@ def validate(model, loader, device, args):
                         continue
                 elif not bool(valid_mask_cpu.any()):
                     continue
-                valid_mask = valid_mask_cpu.to(device, non_blocking=True)
+                valid_idx = valid_mask_cpu.nonzero().squeeze(1).to(device, non_blocking=True)
 
                 z_v_win = z_v_mod_all[:, history_start:history_end]  # (B, H_actual, V*P, comp_dim)
                 z_s_win = z_s_all[:, history_start:history_end]  # (B, H_actual, state_dim)
@@ -1280,7 +1310,7 @@ def validate(model, loader, device, args):
                         z_s_win, intent_emb, observed_mask=((current_t < seg_lens) &
                             (state_visibility[:,current_t] | visibility.reshape(B,S,V)[:,current_t].any(1))
                             if state_visibility is not None and visibility is not None else (current_t < seg_lens)),
-                        **({"timestamp":batch["observation_timesteps"][:,current_t].to(device)} if "observation_timesteps" in batch else {}),
+                        **({"timestamp":obs_ticks[:,current_t]} if obs_ticks is not None else {}),
                     )
 
                     # Target: chunk_size future actions from current time
@@ -1292,7 +1322,7 @@ def validate(model, loader, device, args):
                                 if text_emb is not None else model.intention_head(z_v_win_for_head, z_s_win_for_head, h_for_head))
                         visual_kwargs = model.action_context(z_v_win_for_head) if hasattr(model,"action_context") else {}
                         loss = model.intention_head.loss(
-                            target, cond, dim_weights=dim_weights, sample_mask=valid_mask,
+                            target, cond, dim_weights=dim_weights, sample_mask=valid_mask_cpu,
                             **visual_kwargs,
                         )
                     else:
@@ -1300,7 +1330,7 @@ def validate(model, loader, device, args):
                             z_v_win_for_head, z_s_win_for_head, h_for_head,
                         )
                         loss = F.mse_loss(actions_pred, target, reduction='none')
-                        loss = loss[valid_mask].mean()
+                        loss = loss.index_select(0, valid_idx).mean()
 
                 if args.skip_nan and not torch.isfinite(loss):
                     continue
@@ -1314,12 +1344,12 @@ def validate(model, loader, device, args):
                 # Generative sampling uses a fixed number of denoising steps;
                 # sampling all valid anchors together improves GPU utilization.
                 if args.head_type in ("diffusion", "flow_matching"):
-                    sample_conditions.append(cond[valid_mask])
-                    if visual_kwargs:sample_visual_contexts.append(visual_kwargs["visual_context"][valid_mask])
-                    sample_targets.append(target[valid_mask])
+                    sample_conditions.append(cond.index_select(0, valid_idx))
+                    if visual_kwargs:sample_visual_contexts.append(visual_kwargs["visual_context"].index_select(0, valid_idx))
+                    sample_targets.append(target.index_select(0, valid_idx))
                 else:
-                    pred_valid = actions_pred[valid_mask]
-                    target_valid = target[valid_mask]
+                    pred_valid = actions_pred.index_select(0, valid_idx)
+                    target_valid = target.index_select(0, valid_idx)
                     metric_predictions.append(pred_valid)
                     metric_targets.append(target_valid)
                     if pred_valid.shape[-1] < target_valid.shape[-1]:

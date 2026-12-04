@@ -42,7 +42,7 @@ from training.cached_loading import collate_cached_segments
 from training.plain_history_training import (SparseHistoryEpisodes,
     collate_sparse_histories, plain_history_epoch)
 from data.task_context_policy_dataset import (policy_episode_split, add_context_policy_arguments,
-    context_policy_options, policy_parameter_groups, warm_start_policy)
+    context_policy_options, policy_parameter_groups, warm_start_policy, policy_split_matches)
 
 
 def seed_everything(seed):
@@ -190,9 +190,13 @@ class CachedEpisodes(Dataset):
                 else:visible[t,int(rng.integers(cameras))] = False
             result['observation_camera_mask'] = visible
             if self.drop_state_with_all_views:result['observation_state_mask'] = visible.any(1)
-        handles = getattr(self.dataset, '_dinov2_memmaps', None)
-        if handles is not None:
-            handles.pop(ep, None)
+        release = getattr(self.dataset, 'release_episode', None)
+        if release is not None:
+            release(ep)  # Multi-dataset indices are global; the dataset maps them to its source.
+        else:
+            handles = getattr(self.dataset, '_dinov2_memmaps', None)
+            if handles is not None:
+                handles.pop(ep, None)
         if self.profile:
             result['data_stage_cpu_s'] = dict(episode_metadata_and_mmap_wall_s=time.perf_counter()-before)
         return result
@@ -225,8 +229,10 @@ def collate_segments(items):
 class LengthBucketBatchSampler(Sampler):
     """Randomize inside length-sorted pools to limit padding between batches."""
     def __init__(self, lengths, batch_size, seed, bucket_multiplier=20, drop_last=True,
-                 micro_batch_size=None):
+                 micro_batch_size=None, sort_micro_batches=False):
         self.lengths = list(map(int, lengths))
+        # Sorting inside an accumulation group changes only micro-batch padding.
+        self.sort_micro_batches = bool(sort_micro_batches)
         self.batch_size = int(batch_size)
         self.micro_batch_size = int(micro_batch_size or batch_size)
         if self.batch_size % self.micro_batch_size:
@@ -259,6 +265,8 @@ class LengthBucketBatchSampler(Sampler):
             permutation = torch.randperm(len(batches), generator=generator).tolist()
             for index in permutation:
                 group = batches[index]
+                if self.sort_micro_batches and self.micro_batch_size < self.batch_size:
+                    group = sorted(group, key=lambda i: (self.lengths[i], random_rank[i]))
                 for start in range(0, len(group), self.micro_batch_size):
                     yield group[start:start + self.micro_batch_size]
 
@@ -266,6 +274,28 @@ class LengthBucketBatchSampler(Sampler):
         if self.drop_last:
             return (len(self.lengths) // self.batch_size) * (self.batch_size // self.micro_batch_size)
         return (len(self.lengths) + self.micro_batch_size - 1) // self.micro_batch_size
+
+
+def length_sorted_batches(lengths, batch_size):
+    """Fixed validation batches of similar length; every index is kept once."""
+    order = sorted(range(len(lengths)), key=lambda index: (int(lengths[index]), index))
+    return [order[start:start + batch_size] for start in range(0, len(order), batch_size)]
+
+
+def episode_lengths(dataset, episodes, temporal_sampling, segment_length):
+    return [dataset._get_episode_length(ep) if temporal_sampling == "episode"
+            else min(dataset._get_episode_length(ep), segment_length) for ep in episodes]
+
+
+def uses_sparse_history(name, history_size, temporal_sampling, plain_history_loader):
+    """Context encoders must scan every real observation, including frames
+    between supervised windows. Sparse history loading would skip them."""
+    intent = name.startswith("intent_")
+    memory = name.endswith("_memory") and not name.endswith("no_memory")
+    full_history = name in ("plain_history", "context_history")
+    context = name.startswith(('context_', 'baseline_', 'bc_'))
+    return ((full_history and not context) or (not intent and not context and not memory and
+            history_size == 1 and temporal_sampling == 'episode')) and plain_history_loader == "sparse"
 
 
 def atomic_json(path, value):
@@ -284,7 +314,8 @@ def legacy_resume_defaults(previous):
                            visual_context_mode="none",memory_retrieval_depth=1,memory_intent_query=False,
                            diffusion_train_steps=10,diffusion_loss_repeats=1,warm_start=None,selection_metric="val/loss",visual_token_attention=False,diffusion_clip_sample=False,observation_dropout_prob=0.,drop_state_with_all_views=False,
                            use_task_text=False,text_dim=128,text_vocab=[],head_window_batch_size=2,
-                           length_bucket_multiplier=20)
+                           length_bucket_multiplier=20, length_sorted_micro_batches=False,
+                           max_steps_unit='micro_batches')
     legacy_defaults.update(LEGACY_FLOW_DEFAULTS)
     legacy_defaults.update(text_encoder_type="bag" if previous.get("use_task_text",False) else "clip",text_model_name="distilbert/distilbert-base-uncased",text_model_revision="main",text_max_length=128,vision_backbone="dinov2_vitb14",raw_dim=768,intent_future_weight=0.,intent_future_horizons=[16,64],intent_future_hidden_dim=256,freeze_intent_backbone=False,
                            task_context_fusion='additive',task_context_fusion_dim=128)
@@ -307,7 +338,9 @@ def summarize(out, records, manifest):
     atomic_json(out / "summary.json", records)
     rows = ["# Intention/memory ablation", "",
             f"Dataset: `{manifest['data']}`. Held-out prediction metrics, not simulator success rates.", "",
-            f"Epoch budget: {manifest['epochs']}; optimizer steps/epoch: {manifest['max_steps'] or 'full loader'}.",
+            f"Epoch budget: {manifest['epochs']}; "
+            + ("optimizer steps/epoch" if manifest.get('max_steps_unit') == 'optimizer_steps'
+               else "micro-batches/epoch (legacy)") + f": {manifest['max_steps'] or 'full loader'}.",
             f"Validation batches: {manifest.get('max_val_batches', 0) or 'full loader'}; limited runs are smoke tests only.",
             f"Provisional checkpoint selection: {manifest.get('selection_metric','val/loss')}; closed-loop selection is reported separately.", "",
             "| Variant | Epoch | Val loss | Position MSE | Rotation MSE | Gripper MSE | Gripper accuracy |",
@@ -343,8 +376,16 @@ def evaluate_existing(out):
     if manifest.get('task_context_teacher_provenance') != teacher_args.task_context_teacher_provenance:
         raise ValueError('Teacher provenance changed')
     data.gripper_state_source = manifest.get("gripper_state_source", "legacy_zero")
-    loader = DataLoader(data, batch_size=manifest.get('micro_batch_size') or manifest["batch_size"], shuffle=False,
-        num_workers=0, pin_memory=False, collate_fn=collate_cached_segments)
+    if manifest.get('task_context_matmul_tf32') is False:
+        torch.backends.cuda.matmul.allow_tf32 = False  # Training validation ran without TF32.
+    micro_batch_size = manifest.get('micro_batch_size') or manifest["batch_size"]
+    copy_mode = manifest.get('plain_history_copy_mode', 'direct')
+    # Reproduce the training-time validation order, including any length sorting.
+    val_batches = (dict(batch_sampler=length_sorted_batches(episode_lengths(dataset, val_eps,
+        manifest.get("temporal_sampling", "crop"), manifest["segment_length"]), micro_batch_size))
+        if manifest.get('length_sorted_micro_batches', False) else dict(batch_size=micro_batch_size, shuffle=False))
+    loader = DataLoader(data, **val_batches, num_workers=0, pin_memory=False,
+        collate_fn=collate_cached_segments if copy_mode == 'direct' else collate_segments)
     loader = LimitedBatches(loader, manifest.get('max_val_batches', 0))
     args = SimpleNamespace(history_size=manifest["history_size"], chunk_size=manifest["chunk_size"],
         action_dim=7, head_type=manifest["head_type"], skip_nan=False, gripper_threshold=threshold,
@@ -356,6 +397,9 @@ def evaluate_existing(out):
         with torch.serialization.safe_globals([type(torch.__version__)]):
             checkpoint = torch.load(out / name / "intention_best.pt", map_location="cpu", weights_only=True)
         config = checkpoint["config"]
+        if checkpoint["epoch"] != record["best"]["epoch"]:
+            raise ValueError(f"{name}: best checkpoint epoch {checkpoint['epoch']} does not match "
+                             f"summary best epoch {record['best']['epoch']}")
         model = ALIGNIntentionModel(vision_backbone=config.get("vision_backbone","dinov2_vitb14"), raw_dim=config.get("raw_dim",768), state_dim=config["state_dim"], mamba_output_dim=config["mamba_output_dim"],
             action_dim=7, chunk_size=config["chunk_size"], history_size=config["history_size"],
             num_cameras=len(cameras), compressed_dim=config["compressed_dim"], head_type=config["head_type"],
@@ -374,7 +418,7 @@ def evaluate_existing(out):
             policy_temporal_mamba=config.get('policy_temporal_mamba',False),
             policy_temporal_width=config.get('policy_temporal_width',128),
             policy_temporal_layers=config.get('policy_temporal_layers',1),
-            task_context_bag_text=config.get("task_context_bag_text", False),
+            task_context_bag_text=config.get("task_context_bag_text", False) and name.startswith(('context_', 'baseline_', 'bc_')),
             task_context_strip_tokens=config.get("task_context_strip_tokens", False),
             action_backbone=config.get("action_backbone", "unet"),
             transformer_layers=config.get("transformer_layers", 4),
@@ -407,12 +451,11 @@ def evaluate_existing(out):
         model.vision_encoder = vision
         seed_everything(manifest["seed"] + 10000)
         args.history_size = config["history_size"]
-        if model.task_context is None and (config.get("head_history_mode") == "full" or
-            (model.intention_encoder is None and not model.use_memory_bank and args.history_size == 1 and manifest.get('temporal_sampling') == 'episode')):
+        if uses_sparse_history(name, args.history_size, manifest.get('temporal_sampling', 'crop'),
+                               manifest.get('plain_history_loader', 'sparse')):
             args.plain_head_batch_size = manifest.get("plain_head_batch_size", 32)
-            sparse_loader = DataLoader(SparseHistoryEpisodes(data, args.history_size),
-                batch_size=manifest.get("micro_batch_size") or manifest["batch_size"],
-                num_workers=0, pin_memory=False, collate_fn=collate_sparse_histories)
+            sparse_loader = DataLoader(SparseHistoryEpisodes(data, args.history_size, copy_mode=copy_mode),
+                **val_batches, num_workers=0, pin_memory=False, collate_fn=collate_sparse_histories)
             sparse_loader = LimitedBatches(sparse_loader, manifest.get('max_val_batches', 0))
             val_loss, _, metrics = plain_history_epoch(model, sparse_loader, device, args)
         else:
@@ -519,7 +562,8 @@ def parse_args(argv=None):
                         help="Prediction-based provisional selection; closed-loop selection is separate")
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--max-steps", type=int, default=0,
-                        help="Optimizer steps per epoch; 0 uses the full training loader.")
+                        help="Optimizer steps per epoch; 0 uses the full training loader. "
+                             "Runs whose manifest lacks max_steps_unit resume counting micro-batches.")
     parser.add_argument("--max-val-batches", type=int, default=0,
                         help="Smoke-test validation batch limit; 0 preserves full validation. Must stay fixed on resume.")
     parser.add_argument("--batch-size", type=int, default=2)
@@ -541,6 +585,9 @@ def parse_args(argv=None):
                         help="Batches prefetched per worker when --num-workers is positive.")
     parser.add_argument("--length-bucket-multiplier", type=int, default=20,
                         help="Randomize and batch inside length-sorted pools of this many batches.")
+    parser.add_argument("--length-sorted-micro-batches", action=argparse.BooleanOptionalAction, default=True,
+                        help="Sort each accumulation group by length before splitting it into micro-batches, and "
+                             "order validation by length. Groups are unchanged; legacy runs resume without it.")
     parser.add_argument("--head-window-batch-size", type=int, default=2,
                         help="Group this many supervised anchors per diffusion/flow loss call after ordered memory retrieval; 1 restores one loss call per anchor.")
     parser.add_argument("--seed", type=int, default=42)
@@ -793,7 +840,12 @@ def main(argv=None):
     from data.teacher_policy_context import load_policy_teacher_targets
     teacher_targets = load_policy_teacher_targets(args, dataset, train_eps, val_eps)
     provenance = source_provenance()
-    manifest = dict(vars(args), commit=provenance['commit'], source_provenance=provenance,
+    previous = (json.loads((out / "manifest.json").read_text())
+                if args.resume and (out / "manifest.json").exists() else None)
+    # Resolved before the merge below, which lets saved keys win: legacy runs counted micro-batches.
+    max_steps_unit = (previous.get('max_steps_unit', 'micro_batches') if previous is not None
+                      else 'optimizer_steps')
+    manifest = dict(vars(args), max_steps_unit=max_steps_unit, commit=provenance['commit'], source_provenance=provenance,
         torch=str(torch.__version__), cuda=torch.version.cuda,
         gpu=torch.cuda.get_device_name(), split="task-stratified whole episodes",
         train_episodes=[dataset._episode_keys[ep] for ep in train_eps],
@@ -809,8 +861,10 @@ def main(argv=None):
     from data.task_context_dataset import file_hash
     manifest['task_context_bundle_sha256'] = file_hash(args.task_context_checkpoint) if args.task_context_checkpoint else None
     manifest['policy_warm_start_sha256'] = file_hash(args.policy_warm_start) if args.policy_warm_start else None
-    if args.resume and (out / "manifest.json").exists():
-        previous = json.loads((out / "manifest.json").read_text())
+    if previous is not None:
+        for key in ('train_episodes', 'val_episodes', 'pool_out_dim'):
+            if key in previous and previous[key] != manifest[key]:
+                raise ValueError(f'Resume configuration mismatch: {key}')
         legacy_defaults = legacy_resume_defaults(previous)
         for key in (*LEGACY_FLOW_DEFAULTS, "text_encoder_type","text_model_name","text_model_revision","text_max_length","vision_backbone","raw_dim","intent_future_weight","intent_future_horizons","intent_future_hidden_dim","freeze_intent_backbone",
                     "gripper_state_source", "gripper_transition_fraction", "max_steps", "max_val_batches", "history_size", "plain_history_size", "chunk_size", "segment_length", "batch_size",
@@ -820,7 +874,7 @@ def main(argv=None):
                     "use_task_text", "text_dim", "text_vocab", "task_context_fusion", "task_context_fusion_dim",
                     "intent_dim", "num_intent_tokens", "memory_bank_len", "gripper_loss_weight", "gripper_threshold",
                     "task_context_summary_trainable","task_context_lr","task_context_summary_lr","memory_temporal_cognitive","memory_consolidation_key","memory_merge_timestamp","temporal_sampling","supervision_points","memory_mode","memory_detach_writes","memory_write_fused",
-                    "visual_context_mode","memory_retrieval_depth","memory_intent_query","memory_perceptual_recency","memory_field_masks","memory_pre_state_visual","memory_value_preserving","memory_patch_temporal","memory_context_only","memory_patch_retrieval","diffusion_train_steps","diffusion_loss_repeats","warm_start","selection_metric","visual_token_attention","diffusion_clip_sample","observation_dropout_prob","drop_state_with_all_views","head_window_batch_size","length_bucket_multiplier"):
+                    "visual_context_mode","memory_retrieval_depth","memory_intent_query","memory_perceptual_recency","memory_field_masks","memory_pre_state_visual","memory_value_preserving","memory_patch_temporal","memory_context_only","memory_patch_retrieval","diffusion_train_steps","diffusion_loss_repeats","warm_start","selection_metric","visual_token_attention","diffusion_clip_sample","observation_dropout_prob","drop_state_with_all_views","head_window_batch_size","length_bucket_multiplier","length_sorted_micro_batches","max_steps_unit"):
             if key == 'memory_patch_retrieval':
                 continue  # Per-checkpoint architecture migration is handled below.
             if key in LEGACY_FLOW_DEFAULTS and args.head_type != "flow_matching":
@@ -831,9 +885,12 @@ def main(argv=None):
             if previous.get(key, default) != manifest[key]:
                 raise ValueError(f'Resume policy temporal configuration mismatch: {key}')
         for key in ('task_context_checkpoint','task_context_split_manifest','task_context_trainable',
-                    'task_context_bundle_sha256','task_context_split','task_context_matmul_tf32'):
+                    'task_context_bundle_sha256','task_context_matmul_tf32'):
             if previous.get(key, False if key == 'task_context_trainable' else None) != manifest[key]:
                 raise ValueError(f'Resume context configuration mismatch: {key}')
+        # Pre-fix multi-dataset records named the last HDF5 instead of the manifest.
+        if not policy_split_matches(previous.get('task_context_split'), manifest['task_context_split']):
+            raise ValueError('Resume context configuration mismatch: task_context_split')
         if previous.get('policy_warm_start_sha256') != manifest['policy_warm_start_sha256']:
             raise ValueError('Policy warm-start weights changed on resume')
         patch_changed = previous.get('memory_patch_retrieval', False) != args.memory_patch_retrieval
@@ -855,13 +912,18 @@ def main(argv=None):
     train_data.gripper_transition_fraction = args.gripper_transition_fraction
     train_data.gripper_state_source = val_data.gripper_state_source = args.gripper_state_source
     train_data.profile = val_data.profile = args.profile_data_stages
-    train_lengths = [dataset._get_episode_length(ep) if args.temporal_sampling == "episode"
-                     else min(dataset._get_episode_length(ep), args.segment_length)
-                     for ep in train_eps]
+    train_lengths = episode_lengths(dataset, train_eps, args.temporal_sampling, args.segment_length)
     micro_batch_size = args.micro_batch_size or args.batch_size
     train_sampler = LengthBucketBatchSampler(
         train_lengths, args.batch_size, args.seed, args.length_bucket_multiplier,
-        drop_last=True, micro_batch_size=micro_batch_size)
+        drop_last=True, micro_batch_size=micro_batch_size,
+        sort_micro_batches=args.length_sorted_micro_batches)
+    # SparseHistoryEpisodes indexes 1:1 with val_data, so both share these batches.
+    val_batches = (dict(batch_sampler=length_sorted_batches(episode_lengths(
+        dataset, val_eps, args.temporal_sampling, args.segment_length), micro_batch_size))
+        if args.length_sorted_micro_batches else dict(batch_size=micro_batch_size, shuffle=False))
+    max_steps = args.max_steps * (args.batch_size // micro_batch_size
+        if manifest['max_steps_unit'] == 'optimizer_steps' else 1)
     loader_options = dict(
         num_workers=args.num_workers,
         pin_memory=False,
@@ -891,9 +953,8 @@ def main(argv=None):
         context = name.startswith('context_') or stripped
         scratch = name.startswith('context_scratch_')
         variant_history_size = args.plain_history_size if full_history else args.history_size
-        # Context encoders must scan every real observation, including frames
-        # between supervised windows. Sparse history loading would skip them.
-        sparse_history = ((full_history and not context) or (not intent and not context and not memory and variant_history_size == 1 and args.temporal_sampling == 'episode')) and args.plain_history_loader == "sparse"
+        sparse_history = uses_sparse_history(name, variant_history_size, args.temporal_sampling,
+                                             args.plain_history_loader)
         variant_options = dict(loader_options, pin_memory=(args.pin_memory
             if args.pin_memory is not None else False))
         variant_train_data = SparseHistoryEpisodes(train_data, variant_history_size,
@@ -904,8 +965,8 @@ def main(argv=None):
                     collate_cached_segments if args.plain_history_copy_mode == 'direct' else collate_segments)
         train_loader = DataLoader(variant_train_data, batch_sampler=train_sampler,
                                   collate_fn=collator, **variant_options)
-        val_loader = DataLoader(variant_val_data, batch_size=micro_batch_size,
-                                shuffle=False, collate_fn=collator, **variant_options)
+        val_loader = DataLoader(variant_val_data, **val_batches,
+                                collate_fn=collator, **variant_options)
         val_loader = LimitedBatches(val_loader, args.max_val_batches)
         seed_everything(args.seed)
         model = ALIGNIntentionModel(vision_backbone=args.vision_backbone,raw_dim=args.raw_dim,state_dim=args.state_dim,
@@ -913,7 +974,7 @@ def main(argv=None):
             action_dim=7, chunk_size=args.chunk_size, history_size=variant_history_size,
             num_cameras=len(args.cameras), compressed_dim=args.compressed_dim,
             head_type=args.head_type, head_history_mode="full" if full_history else "mean",
-            task_context_bag_text=args.task_context_bag_text,
+            task_context_bag_text=args.task_context_bag_text and context,
             task_context_strip_tokens=stripped,
             action_backbone=args.action_backbone,
             transformer_layers=args.transformer_layers, transformer_heads=args.transformer_heads,
@@ -1021,6 +1082,15 @@ def main(argv=None):
                     print(f"SKIP completed {name} (checkpoint epoch {saved['epoch']})",flush=True)
                     if memory_patch_transition(model, saved):
                         print(f"  Memory architecture unchanged in completed checkpoint; increase --epochs beyond {saved['epoch']} to train the new memory.",flush=True)
+                    # A parent resume after workers still reports it; keep a
+                    # matching summary record (it may hold re-evaluated metrics).
+                    current, record = records.get(name), saved["record"]
+                    if (current is None or current.get("completed_epochs") != record.get("completed_epochs")
+                            or current.get("best", {}).get("epoch") != record["best"]["epoch"]):
+                        records[name] = record
+                    if args.checkpoint_staging_dir:
+                        with checkpoints:
+                            pass  # Entering re-mirrors completed local checkpoints to --output.
                     del model,optimizer,params,vision,saved
                     torch.cuda.empty_cache()
                     continue
@@ -1074,7 +1144,9 @@ def main(argv=None):
         atomic_json(run / "config.json", config)
         torch.cuda.reset_peak_memory_stats()
         print(f"START {name}: {config['trainable_parameters']:,} trainable parameters", flush=True)
-        with checkpoints, (run / "metrics.jsonl").open("a" if start_epoch > 1 else "w", buffering=1) as log:
+        if start_epoch == 1:
+            checkpoints.discard_staged()  # Fresh/restarted variant: never mirror an older run's staged files.
+        with checkpoints,(run / "metrics.jsonl").open("a" if start_epoch > 1 else "w", buffering=1) as log:
             for epoch in range(start_epoch, args.epochs + 1):
                 checkpoints.raise_if_failed()
                 train_data.epoch = epoch
@@ -1084,10 +1156,10 @@ def main(argv=None):
                 train_start = time.perf_counter()
                 if sparse_history:
                     train_loss, _ = plain_history_epoch(model, train_loader, device,
-                        loop_args, optimizer=optimizer, max_steps=args.max_steps)
+                        loop_args, optimizer=optimizer, max_steps=max_steps)
                 else:
                     train_loss, _ = train_v4_epoch(model, train_loader, optimizer, device,
-                        loop_args, max_steps=args.max_steps)
+                        loop_args, max_steps=max_steps)
                 train_wall_s = time.perf_counter() - train_start
                 seed_everything(args.seed + 10000)
                 val_start = time.perf_counter()
@@ -1103,8 +1175,15 @@ def main(argv=None):
                             "val_wall_s": val_wall_s})
                 if not np.isfinite(train_loss) or not np.isfinite(val_loss):
                     raise FloatingPointError(f"Nonfinite loss in {name}: {row}")
-                checkpoint_start = time.perf_counter()
+                # Reject before any save: a committed checkpoint must have a writable metrics row.
                 selection_score = row[args.selection_metric]
+                if not np.isfinite(selection_score):
+                    raise FloatingPointError(f"Nonfinite {args.selection_metric} in {name}: {row}")
+                try:
+                    json.dumps(row, allow_nan=False)
+                except ValueError as error:
+                    raise FloatingPointError(f"Nonfinite metrics in {name}: {row}") from error
+                checkpoint_start = time.perf_counter()
                 improved = selection_score < best
                 if improved:
                     best = selection_score

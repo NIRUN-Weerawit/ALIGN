@@ -49,8 +49,11 @@ class SparseHistoryEpisodes(Dataset):
             result['state_mask'] = item['observation_state_mask'][unique]
         # A direct-read item retains its source view until collation. Dropping
         # the cache reference releases that mmap as soon as the item is freed.
+        release = getattr(self.episodes.dataset, 'release_episode', None)
         handles = getattr(self.episodes.dataset, '_dinov2_memmaps', None)
-        if handles is not None:
+        if release is not None:
+            release(self.episodes.episodes[index])
+        elif handles is not None:
             handles.pop(self.episodes.episodes[index], None)
         if self.profile:
             result['data_stage_cpu_s'] = dict(

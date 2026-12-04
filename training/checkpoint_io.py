@@ -61,6 +61,44 @@ def latest_resume_checkpoint(paths):
     return max(found,key=lambda item:item[0])[1] if found else None
 
 
+def _fsync_path(path, best_effort=False):
+    try:
+        fd=os.open(path,os.O_RDONLY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+    except OSError:
+        # Some filesystems refuse directory fsync; file data was already synced.
+        if not best_effort:raise
+
+
+def _saved_epoch(path):
+    try:
+        saved=torch.load(path,map_location='cpu',weights_only=True,mmap=True)
+        return int(saved['epoch'])
+    except Exception:
+        return None
+
+
+def _resync_needed(source, destination):
+    """Copy a leftover staged file only over missing or provably older output.
+
+    The output may be newer when a resume ran without staging. Equal epochs
+    are the same generation unless retrained; then the later write wins.
+    """
+    try:
+        a,b=os.stat(source),os.stat(destination)
+    except FileNotFoundError:
+        return True
+    if (a.st_size,a.st_mtime_ns)==(b.st_size,b.st_mtime_ns):
+        return False
+    local,remote=_saved_epoch(source),_saved_epoch(destination)
+    if remote is None:
+        return True
+    if local is None:
+        return a.st_mtime_ns>b.st_mtime_ns
+    return (local,a.st_mtime_ns)>(remote,b.st_mtime_ns)
+
+
 class CheckpointWriter:
     def __init__(self, output, staging_root=None):
         self.output = Path(output)
@@ -78,6 +116,8 @@ class CheckpointWriter:
         self._closing = False
         self._thread = None
         self._last_mirrored = {}
+        self._resync = set()
+        self._discard = False
         self._lock_file = None
 
     def __enter__(self):
@@ -92,8 +132,12 @@ class CheckpointWriter:
             # A previous interrupted process may leave immutable generations.
             # Advertised canonical recovery files are separate hard links.
             try:
-                for pattern in ['.*.ready','.*.tmp','.*.link']:
+                for pattern in ['.*.ready','.*.resync','.*.tmp','.*.link']:
                     for path in self.local.glob(pattern):path.unlink()
+                if self._discard:
+                    for path in self._staged_files():path.unlink()
+                else:
+                    self._queue_resync()
             except BaseException:
                 self._release_lock()
                 raise
@@ -101,6 +145,29 @@ class CheckpointWriter:
                                             name='checkpoint-mirror')
             self._thread.start()
         return self
+
+    def discard_staged(self):
+        """Fresh start: on enter, drop staged files of an earlier run at this output."""
+        if self._thread is not None:
+            raise RuntimeError('discard_staged must precede entering the writer')
+        self._discard=True
+
+    def _staged_files(self):
+        return [p for p in self.local.iterdir() if not p.name.startswith('.') and p.is_file()]
+
+    def _queue_resync(self):
+        # Canonical files left by a killed process may never have reached the
+        # output. Canonical inodes are never rewritten in place, so a fresh hard
+        # link is an immutable generation. The mirror thread skips files whose
+        # output is not older, keeping NFS calls off the training thread.
+        # Archives queue last.
+        names=sorted((p.name for p in self._staged_files()),
+                     key=lambda name:(name.startswith('epoch_'),name))
+        for filename in names:
+            generation=self.local/f'.{filename}.{uuid.uuid4().hex}.resync'
+            os.link(self.local/filename,generation)
+            self._pending[filename]=(generation,None)
+            self._resync.add(filename)
 
     def raise_if_failed(self):
         with self._condition:
@@ -137,8 +204,9 @@ class CheckpointWriter:
         with self._condition:
             # Named latest/best checkpoints coalesce. Explicit per-epoch archives
             # cannot be dropped, so apply backpressure instead of filling disk.
+            # Resync links pin no extra space and do not count.
             self._condition.wait_for(lambda:filename in self._pending or
-                len(self._pending)<3 or self._failure is not None or self._closing)
+                len(self._pending.keys()-self._resync)<3 or self._failure is not None or self._closing)
             if self._closing:
                 raise RuntimeError('Checkpoint writer is closed')
         self.raise_if_failed()
@@ -152,8 +220,12 @@ class CheckpointWriter:
             raise OSError(f'Insufficient checkpoint staging space in {directory}; previous checkpoints retained')
         try:
             torch.save(payload,temporary)
+            # Durable data before the rename, so a host crash cannot publish a
+            # torn canonical file.
+            _fsync_path(temporary)
             if self.local is None:
                 temporary.replace(canonical)
+                _fsync_path(directory,best_effort=True)
                 return
             temporary.replace(generation)
             # Hard links share storage. The canonical local recovery point is
@@ -164,6 +236,7 @@ class CheckpointWriter:
                 link.replace(canonical)
             finally:
                 link.unlink(missing_ok=True)
+            _fsync_path(directory,best_effort=True)
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
@@ -173,6 +246,7 @@ class CheckpointWriter:
             previous=self._pending.pop(filename,None)
             if previous is not None:
                 previous[0].unlink(missing_ok=True)
+            self._resync.discard(filename)
             self._pending[filename]=(generation,payload.get('epoch'))
             self._condition.notify_all()
         self.raise_if_failed()
@@ -181,6 +255,11 @@ class CheckpointWriter:
         temporary=destination.with_name(destination.name+f'.{uuid.uuid4().hex}.tmp')
         try:
             shutil.copyfile(source,temporary)
+            # Mirrors carry the local mtime so resume can detect stale output;
+            # without it resume merely re-copies.
+            stat=os.stat(source)
+            try:os.utime(temporary,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+            except OSError:pass
             temporary.replace(destination)
         finally:
             temporary.unlink(missing_ok=True)
@@ -200,10 +279,22 @@ class CheckpointWriter:
                 self._condition.wait_for(lambda:self._pending or self._closing)
                 if not self._pending:
                     return
-                filename,(source,epoch)=self._pending.popitem(last=False)
+                # Fresh generations first: saves wait on them, never on resync.
+                filename=next((name for name in self._pending if name not in self._resync),
+                              next(iter(self._pending)))
+                source,epoch=self._pending.pop(filename)
+                resync=filename in self._resync
+                self._resync.discard(filename)
                 self._active=filename
             started=time.perf_counter()
             try:
+                if resync and not _resync_needed(source,self.output/filename):
+                    source.unlink(missing_ok=True)
+                    with self._condition:
+                        self._active=None
+                        self._condition.notify_all()
+                    continue
+                if resync:epoch=_saved_epoch(source)
                 self.output.mkdir(parents=True,exist_ok=True)
                 self._copy_atomic(source,self.output/filename)
                 source.unlink(missing_ok=True)
