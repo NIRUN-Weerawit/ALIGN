@@ -42,8 +42,54 @@ from data.align_dataset import ALIGNDataset, head_collate
 from eval.eval_intention import load_intention_model
 from eval.libero_protocol import (select_evaluation_episodes, context_handover_mode,
     reset_simulation, load_initial_sim_state, task_succeeded, assess_expert_replay)
-from eval.task_estimation import TaskLabelEstimator, TaskEstimationTrace, PeakTaskSnapshot, summarize_task_estimation
+from eval.task_estimation import TaskLabelEstimator, TaskEstimationTrace, PeakTaskSnapshot, StableTaskSnapshot, summarize_task_estimation
 from eval.evaluation_summary import write_evaluation_summary, render_evaluation_summary
+from eval.task_code import (TASK_CODES, DEFAULT_DONOR_MAP, LIBERO_GOAL_INSTRUCTIONS, GoalMatrix,
+    load_donor_map, validate_task_code_args, apply_task_code, policy_task_texts, model_uses_task_text,
+    task_code_summary, check_goal_matrix_tasks, check_goal_matrix_true_task)
+
+
+SPLIT_PARTITIONS = ('train_episodes', 'development_episodes', 'confirmation_episodes')
+
+
+def resolve_split_prefix(prefix, data_path):
+    """'auto' derives '<data stem>__' (multi-dataset split keys); None/'' disables filtering."""
+    if not prefix:
+        return None
+    return Path(data_path).stem + '__' if prefix == 'auto' else prefix
+
+
+EPISODE_LISTS = ('val_episodes', 'train_episodes')
+
+
+def _strip_split_keys(keys, prefix):
+    return [key.removeprefix(prefix) for key in keys if isinstance(key, str) and key.startswith(prefix)]
+
+
+def filter_split_prefix(config, prefix):
+    """Keep only saved episode keys starting with prefix, with the prefix removed.
+
+    A multi-dataset checkpoint stores keys like 'libero_goal__demo_0'; evaluating on
+    one single-dataset HDF5 needs them restricted to that dataset. This applies to the
+    protected task_context_split partitions and to the plain val_episodes /
+    train_episodes lists (multi-dataset ablations without task context have no
+    task_context_split). Returns a shallow copy and leaves config untouched; an
+    empty prefix returns config itself.
+    """
+    if not prefix:
+        return config
+    updates = {}
+    split = config.get('task_context_split')
+    if split is not None:
+        split = dict(split)
+        for name in SPLIT_PARTITIONS:
+            if isinstance(split.get(name), list):
+                split[name] = _strip_split_keys(split[name], prefix)
+        updates['task_context_split'] = split
+    for name in EPISODE_LISTS:
+        if isinstance(config.get(name), list):
+            updates[name] = _strip_split_keys(config[name], prefix)
+    return dict(config, **updates) if updates else config
 
 
 def summarize_task_success(episode_results):
@@ -59,6 +105,10 @@ def summarize_task_success(episode_results):
         for task, counts in sorted(tasks.items())
     }
 from data.gripper_state import previous_gripper_commands, carry_gripper_state, executed_binary_gripper
+from eval.switching import XVLA as SWITCH_XVLA, SwitchingConfig, SwitchingController
+from eval.partner_noise import PartnerNoiseConfig, apply_partner_noise, partner_noise_offsets, partner_noise_seed
+from eval.expert_dataset import (ABSOLUTE_OSC, DELTA_OSC, dataset_action_space, dataset_gripper_from_simulator, osc_delta_mode,
+                                 pad_expert_actions, set_osc_absolute)
 
 # MuJoCo / LIBERO imports (optional — only needed for --use-mujoco)
 try:
@@ -481,8 +531,12 @@ def run_replay_in_sim(
     rotation_convention: str = "libero",
     initial_sim_state=None,
     record_frames: bool = True,
+    expert_action_space: str = DELTA_OSC,
 ) -> Dict:
     """Replay dataset's expert actions in MuJoCo sim. Record frames.
+
+    Absolute-OSC expert datasets (eval/expert_dataset.py) are replayed with the
+    absolute controller; the controller returns to delta mode afterwards.
 
     This shows what the sim looks like if you apply the expert actions
     from the dataset. The sim state is reset, then each step applies
@@ -496,6 +550,10 @@ def run_replay_in_sim(
           - n_steps: number of steps run
     """
     obs = reset_simulation(env, initial_sim_state)
+    # Reset rebuilds robosuite controllers, so select the mode afterwards.
+    absolute_expert = expert_action_space == ABSOLUTE_OSC
+    if absolute_expert:
+        set_osc_absolute(env, True)
     frames = []
     sim_positions = []
     errors = []
@@ -508,11 +566,8 @@ def run_replay_in_sim(
         # Pad with zero gripper
         pad = np.zeros((actions.shape[0], 7 - actions.shape[1]), dtype=actions.dtype)
         actions = np.concatenate([actions, pad], axis=1)
-    # Hold the final gripper command; padded motion must be zero.
-    if len(actions) < max_steps:
-        pad = np.tile(np.zeros_like(actions[-1:]), (max_steps - len(actions), 1))
-        pad[:, 6] = actions[-1, 6]
-        actions = np.concatenate([actions, pad], axis=0)
+    # Hold the final gripper command and pose (zero delta or repeated absolute goal).
+    actions = pad_expert_actions(actions, max_steps, expert_action_space)
 
     first_success_step = -1 if success else None
     for step in range(0 if success else max_steps):
@@ -544,6 +599,8 @@ def run_replay_in_sim(
         sim_positions[-1] = sim_eef_after
         if success:
             break
+    if absolute_expert:
+        set_osc_absolute(env, False)
 
     return {
         "frames": frames,
@@ -602,8 +659,23 @@ def run_model_in_sim(
     task_estimator=None,
     actual_task_name: Optional[str] = None,
     task_context_oracle=None,
+    expert_action_space: str = DELTA_OSC,
+    switching=None,
+    partner_offsets: Optional[np.ndarray] = None,
+    goal_monitor=None,
 ) -> Dict:
     """Run V4 model in MuJoCo sim. Record frames.
+
+    ``goal_monitor`` (an ``eval.task_code.GoalMatrix``) evaluates every task's goal at reset
+    and after every executed step; it never changes the rollout.
+
+    With ``switching`` (an ``eval.switching.SwitchingController``), live X-VLA
+    and the model alternate control instead of a dataset prefix: X-VLA turns use
+    the absolute controller, model turns the delta controller, and the task
+    context is snapshotted/resumed at each handover (see eval/switching.py).
+
+    With an absolute-OSC expert dataset, expert steps use the absolute
+    controller and the controller switches to delta mode at the handover.
 
     If `timing_log` is provided, each step appends a dict with per-step
     timing information (used by tools/measure_action_horizon_speed.py
@@ -662,20 +734,22 @@ def run_model_in_sim(
         actions = np.concatenate([actions, pad], axis=1)
     ep_len = n_actions
     # Expert-only tail holds position and the last gripper command.
-    if len(actions) < max_steps:
-        pad = np.zeros((max_steps - len(actions), 7), dtype=actions.dtype)
-        pad[:, 6] = actions[-1, 6]
-        actions = np.concatenate([actions, pad], axis=0)
+    actions = pad_expert_actions(actions, max_steps, expert_action_space)
     obs = reset_simulation(env, initial_sim_state)
     frames = []
     sim_positions = []
     errors = []
     stored_actions = []
     executed_actions = []
+    step_actor = []      # 'xvla'/'align' under switching, else 'expert'/'policy'
+    absolute_rows = []   # executed row is an absolute OSC goal (not a delta)
+    partner_offset_rows = []  # partner-noise offsets actually applied (partner steps only)
     episode_success = task_succeeded(env, False, 0.)
     success_before_handover = episode_success
     success_after_handover = False
     first_success_step = -1 if episode_success else None
+    if goal_monitor is not None:
+        goal_monitor.reset(env)  # binds to this scene (fails loudly) and records step -1
     if hasattr(model, "reset_episode"):
         model.reset_episode()
     text_emb = None
@@ -733,18 +807,41 @@ def run_model_in_sim(
         frame_buffer.append(init_frame_stack.copy())
 
     n_steps = max_steps
-    switch_step = max_steps if switch_at == 1 else int(ep_len * switch_at)
-    if 0 < switch_at < 1 and switch_step >= max_steps:
-        raise ValueError('max_steps ends before requested handover')
-    resolved_context_mode = context_handover_mode(task_context_mode, switch_step, switch_at == 1)
+    if switching is not None:
+        # Handover steps are decided online by the turn controller.
+        # A task-context policy, or a pure current-observation policy (no context, intent,
+        # memory or history stream: nothing to snapshot, it simply acts on its turns).
+        if (getattr(model, 'task_context', None) is None) != (intention_stream is None):
+            raise ValueError('Switching evaluation requires a task-context policy or a pure '
+                             'current-observation policy without an intention stream')
+        if task_context_mode not in ('handover', 'dynamic') or \
+                (task_context_mode == 'dynamic') != (switching.config.context == 'dynamic'):
+            raise ValueError('Switching uses --task-context-mode handover (refresh/fixed snapshots) '
+                             'or dynamic (switching context dynamic)')
+        if task_estimator is not None or task_context_oracle is not None:
+            raise ValueError('Switching evaluation does not support task estimators or oracle context')
+        switch_step = None
+        resolved_context_mode = task_context_mode
+        absolute_expert = False
+        set_osc_absolute(env, True)  # turn 1 is X-VLA (native absolute OSC)
+    else:
+        switch_step = max_steps if switch_at == 1 else int(ep_len * switch_at)
+        if 0 < switch_at < 1 and switch_step >= max_steps:
+            raise ValueError('max_steps ends before requested handover')
+        resolved_context_mode = context_handover_mode(task_context_mode, switch_step, switch_at == 1)
+        # Reset rebuilt the controller in delta mode; absolute experts need absolute
+        # control until the handover step switches it back.
+        absolute_expert = expert_action_space == ABSOLUTE_OSC and switch_step > 0
+        if absolute_expert:
+            set_osc_absolute(env, True)
     if task_context_oracle is not None and (resolved_context_mode != 'handover' or task_estimator is None
             or getattr(model,'task_context',None) is None):
         raise ValueError('Oracle context requires a context policy, estimator, and explicit handover snapshot')
     peak_snapshot = None
-    if getattr(model,'task_context',None) is not None and resolved_context_mode == 'freeze':
+    if getattr(model,'task_context',None) is not None and resolved_context_mode in ('freeze', 'stable'):
         if task_estimator is None:
-            raise ValueError('Highest-score freeze requires --task-estimator; use handover for the legacy snapshot or dynamic for continuing tokens')
-        peak_snapshot = PeakTaskSnapshot(task_estimator)
+            raise ValueError('Stable/highest-score selection requires --task-estimator; use handover for the legacy snapshot or dynamic for continuing tokens')
+        peak_snapshot = (StableTaskSnapshot if resolved_context_mode == 'stable' else PeakTaskSnapshot)(task_estimator)
     task_trace = None
     if task_estimator is not None:
         if getattr(model,'task_context',None) is None or intention_stream is None:
@@ -789,6 +886,7 @@ def run_model_in_sim(
     n_model_calls_so_far: int = 0
     # Maps each entry's source call index (so we can decay its weight).
     pending_source_call_idx: List[int] = []
+    switching_expert_success = False
 
     for step in range(0 if episode_success else n_steps):
         step_t0 = time.perf_counter()  # wall-clock for the entire env step
@@ -828,7 +926,13 @@ def run_model_in_sim(
         # With ensemble="uniform" / "decay", the buffer keeps K predictions
         # around for ensembling; we still call the model every H steps.
         model_inferred_this_step = False
-        context_handover = getattr(model, 'task_context', None) is not None and step == switch_step
+        transition = switching.begin_step(step, obs, env) if switching is not None else None
+        if switching is not None:
+            context_handover = transition == 'to_align'
+            expert_acting = switching.actor == SWITCH_XVLA
+        else:
+            context_handover = getattr(model, 'task_context', None) is not None and step == switch_step
+            expert_acting = step < switch_step
         if context_handover:
             # Replan at authority transfer; queued human-phase predictions must
             # not become the first autonomous action. Preserve all observed state.
@@ -863,7 +967,12 @@ def run_model_in_sim(
                                  if hasattr(model, 'memory_cognitive_input') else None)
                     bank.observe_only(stream_out['z_v_pooled_seq'][:,-1],stream_out['z_s_seq'][:,-1],cognitive,
                         observed_mask=stream_out['observed_mask'],timestamp=stream_out['timestamp'])
-            if context_handover and resolved_context_mode == 'handover':
+            if switching is not None and switching.config.context != 'dynamic':
+                if transition == 'to_align' and (switching.turn_index == 2 or switching.config.context == 'refresh'):
+                    intention_stream.freeze_task()  # turn 2; and turn 4 when refreshing
+                elif transition == 'to_xvla' and switching.config.context == 'refresh':
+                    intention_stream.resume_human()  # task inference sees X-VLA's return move
+            elif context_handover and resolved_context_mode == 'handover':
                 intention_stream.freeze_task()
             if task_context_oracle is not None and step >= switch_step:
                 selected = task_context_oracle.observe(step,switch_step,intention_stream.cache.last_task)
@@ -999,13 +1108,28 @@ def run_model_in_sim(
 
         # Native policy chunks may contain absolute goals. Convert only when
         # executing, using the current pose even when reusing a queued chunk.
+        if absolute_expert and step == switch_step:
+            # Handover: the policy acts through the delta controller from this step.
+            set_osc_absolute(env, False)
+        if transition in ('to_align', 'to_xvla'):
+            set_osc_absolute(env, transition == 'to_xvla')
         if hasattr(model, "to_libero_action"):
-            a_model = model.to_libero_action(a_model, obs, env)
+            if absolute_expert and step < switch_step:
+                # Conversion targets the delta controller the policy uses after handover.
+                with osc_delta_mode(env):
+                    a_model = model.to_libero_action(a_model, obs, env)
+            else:
+                a_model = model.to_libero_action(a_model, obs, env)
         # 5. Build the final action
         a_model_scaled = a_model.copy()
         a_model_scaled[:6] *= action_scale
 
-        if step < switch_step:
+        if switching is not None and expert_acting:
+            # Live X-VLA: absolute world-frame goal; gripper to dataset convention
+            # so the shared conversion below yields the same simulator command.
+            final_action = switching.xvla_action().copy()
+            final_action[6] = dataset_gripper_from_simulator(final_action[6])
+        elif expert_acting:
             # Phase 1: expert controls, model observes
             final_action = actions[step].copy()
             # Simulate human mistake / teleop noise on the expert action.
@@ -1017,6 +1141,12 @@ def run_model_in_sim(
         else:
             # Phase 2: model controls
             final_action = a_model_scaled.copy()
+        if partner_offsets is not None and expert_acting:
+            # Imprecise partner (eval/partner_noise.py): offset its absolute world-frame goal.
+            if not (switching is not None or absolute_expert):
+                raise RuntimeError('Partner noise needs absolute-OSC partner commands')
+            final_action = apply_partner_noise(final_action, partner_offsets[step])
+            partner_offset_rows.append(partner_offsets[step])
         
         # Carry the executed command in dataset/model units into the next state.
         # Simulator polarity conversion below must not overwrite this value.
@@ -1030,20 +1160,34 @@ def run_model_in_sim(
 
 
         if debug:
-            print(f"Step {step}: phase={'expert' if step < switch_step else 'model'} "
+            print(f"Step {step}: phase={'expert' if expert_acting else 'model'} "
                   f"action={a_model}")
 
         stored_actions.append(a_model_scaled.copy())
         executed_actions.append(final_action.copy())
+        step_actor.append(switching.actor if switching is not None else ('expert' if expert_acting else 'policy'))
+        absolute_rows.append(bool(expert_acting and (switching is not None or absolute_expert)))
 
         # 6. Step sim
         obs, reward, done, info = env.step(final_action)
+        if switching is not None:
+            switching.end_step(step, final_action[6])
         succeeded = task_succeeded(env, done, reward)
+        if goal_monitor is not None:
+            goal_monitor.observe(step)
         if succeeded:
             if first_success_step is None:
                 first_success_step = step
             episode_success = True
-            if step < switch_step:
+            if switching is not None:
+                # Credit only the controller that was acting when the task completed.
+                if expert_acting:
+                    switching_expert_success = True
+                if switching.first_handover is None:
+                    success_before_handover = True
+                elif not expert_acting:
+                    success_after_handover = True
+            elif step < switch_step:
                 success_before_handover = True
             else:
                 success_after_handover = True
@@ -1064,7 +1208,13 @@ def run_model_in_sim(
         if succeeded:
             break
 
+    switching_summary = None
+    if switching is not None:
+        switching_summary = switching.summary(len(sim_positions), first_success_step)
+        switching_summary['xvla_completed_task'] = switching_expert_success
+        switch_step = switching.first_handover if switching.first_handover is not None else len(sim_positions)
     return {
+        "switching": switching_summary,
         "frames": frames,
         "sim_positions": np.asarray(sim_positions,dtype=np.float32).reshape(-1,6),
         "errors": np.array(errors),
@@ -1079,18 +1229,62 @@ def run_model_in_sim(
         "success_before_handover": success_before_handover,
         "success_after_handover": success_after_handover,
         "first_success_step": first_success_step,
-        "policy_eligible": switch_step < max_steps and not success_before_handover,
+        "policy_eligible": (switch_step < max_steps and not success_before_handover
+                            and (switching is None or switching.first_handover is not None)),
         "executed_actions": np.asarray(executed_actions,dtype=np.float32).reshape(-1,7),
+        "step_actor": np.asarray(step_actor, dtype='U6'),
+        "absolute_rows": np.asarray(absolute_rows, dtype=bool),
+        "partner_noise": (None if partner_offsets is None else dict(
+            partner_steps=len(partner_offset_rows),
+            rms_position_m=float(np.sqrt(np.mean(np.square(np.asarray(partner_offset_rows)[:, :3]))))
+            if partner_offset_rows else 0.0,
+            rms_rotation_rad=float(np.sqrt(np.mean(np.square(np.asarray(partner_offset_rows)[:, 3:6]))))
+            if partner_offset_rows else 0.0)),
         "action_magnitude_model": float(np.mean(np.linalg.norm(
             np.array(stored_actions)[:min(n_actions, max_steps), :6], axis=1
         ))) if stored_actions else 0.0,
-        "action_magnitude_dataset": float(np.mean(np.linalg.norm(
+        # Absolute expert rows are world poses, not commands comparable with the policy's deltas.
+        "action_magnitude_dataset": (None if expert_action_space == ABSOLUTE_OSC else float(np.mean(np.linalg.norm(
             actions[:min(n_actions, max_steps), :6], axis=1
-        ))),
+        )))),
         "success": success_after_handover and not success_before_handover,
         "task_estimation": task_trace.summary() if task_trace is not None else None,
         "task_estimation_trace": task_trace,
+        "goal_first_step": goal_monitor.result() if goal_monitor is not None else None,
     }
+
+
+def _error_after_handover(errors, switch_step, switching):
+    """Policy-only tracking error: under switching, only ALIGN-turn steps count."""
+    errors = np.asarray(errors)
+    if switching is None:
+        return float(np.mean(errors[switch_step:])) if len(errors) > switch_step else None
+    steps = [s for t in switching['turns'] if t['actor'] == 'align'
+             for s in range(t['start'], min(t['end'], len(errors)))]
+    return float(np.mean(errors[steps])) if steps else None
+
+
+def summarize_switching(rows):
+    """Turn outcomes across switching episodes (policy success is ALIGN-turn completion)."""
+    rows = [r for r in rows if r.get('switching')]
+    count = lambda predicate: sum(bool(predicate(r)) for r in rows)
+    turn = lambda r, i: r['switching']['turns'][i] if len(r['switching']['turns']) > i else None
+    first_end = {}
+    for r in rows:
+        first = turn(r, 0)
+        if first is not None:
+            first_end[first['reason']] = first_end.get(first['reason'], 0) + 1
+    return dict(
+        episodes=len(rows),
+        first_turn_end_reasons=first_end,
+        align_grasp_completed=count(lambda r: r['switching']['align_grasp_completed']),
+        reached_final_align_turn=count(lambda r: r['switching']['reached_final_align_turn']),
+        align_success=count(lambda r: r['success']),
+        xvla_turn_success=count(lambda r: r['switching'].get('xvla_completed_task')),
+        success_by_turn={str(t): count(lambda r, t=t: r['switching']['success_turn'] == t) for t in (1, 2, 3, 4)},
+        align_success_given_grasp=(f"{count(lambda r: r['success'] and r['switching']['align_grasp_completed'])}/"
+                                   f"{count(lambda r: r['switching']['align_grasp_completed'])}"),
+    )
 
 
 def _extract_dataset_frames(
@@ -1150,6 +1344,7 @@ def save_video_3panel(
     out_path: str,
     fps: int = 20,
     switch_step: int = 0,
+    turns: Optional[List[Dict]] = None,
 ) -> None:
     """Save a 3-panel MP4 video: [Dataset Recording | Expert Replay | Model Inference].
 
@@ -1188,7 +1383,16 @@ def save_video_3panel(
         m = model_frames[i]
 
         # Labels for each panel
-        if i < switch_step:
+        turn = next((t for t in turns if t['start'] <= i < t['end']), turns[-1]) if turns else None
+        if turn is not None:
+            just_handed = turn['start'] > 0 and i - turn['start'] < 10
+            labels = [
+                "Dataset Recording",
+                f"Expert Replay: t={i}",
+                f"t={i} Turn {turn['turn']}: " + ('X-VLA (live)' if turn['actor'] == 'xvla' else 'ALIGN')
+                + (f"  << HANDOVER at t={turn['start']}" if just_handed else ''),
+            ]
+        elif i < switch_step:
             labels = [
                 "Dataset Recording",
                 f"Expert Replay: t={i}",
@@ -1234,7 +1438,12 @@ def save_video_3panel(
                 arr[:] = np.array(img)
 
         # Add switch indicator on model panel (vertical red line)
-        if switch_step > 0 and i == switch_step and i < len(model_frames):
+        if turn is not None:
+            if turn['start'] > 0 and i - turn['start'] < 10:
+                # Red frame around the model panel for 10 frames after every handover.
+                color = [255, 0, 0] if turn['actor'] == 'align' else [255, 160, 0]
+                m[:5], m[-5:], m[:, :5], m[:, -5:] = color, color, color, color
+        elif switch_step > 0 and i == switch_step and i < len(model_frames):
             m[0:target_h, 0:3] = [255, 0, 0]  # red left edge marker
 
         panel = np.concatenate([d, r, m], axis=1)
@@ -1252,6 +1461,11 @@ def main(argv=None):
     )
     parser.add_argument("--data", required=True,
                         help="Path to HDF5 dataset.")
+    parser.add_argument('--expert-data', default=None,
+                        help='Optional expert-prefix HDF5 (e.g. recorded native X-VLA rollouts). --data still '
+                             'defines episode selection and the checkpoint split; expert actions, poses, frames, '
+                             'initial states and demonstration lengths come from this file. Its meta/action_space '
+                             'may be absolute_osc (see eval/expert_dataset.py).')
     parser.add_argument("--checkpoint", required=True,
                         help="ALIGN .pt checkpoint, or XVLA HF snapshot/cache directory/repo ID")
     parser.add_argument("--policy-type", choices=["align", "xvla"], default="align")
@@ -1272,17 +1486,21 @@ def main(argv=None):
                         help="Path to a text file with episode keys to evaluate "
                              "(one per line, e.g. 'ep_000001'). "
                              "Use scripts/save_val_episodes.py to generate this from a training run.")
+    parser.add_argument('--split-prefix', default=None,
+                        help="Multi-dataset checkpoints: keep only protected-split keys with this prefix "
+                             "(e.g. 'libero_goal__') and strip it before matching --data episodes. "
+                             "'auto' uses '<--data file stem>__'. Default: no filtering.")
     parser.add_argument('--episode-set', choices=['development', 'comparison'], default='development',
                         help='Saved development by default; comparison uses an explicit episode file and reports training overlap')
     parser.add_argument('--preflight-only', action='store_true',
                         help='Validate checkpoint split, cameras and handover without loading DINO or running simulation')
     parser.add_argument('--replay-only', action='store_true',
                         help='Validate expert replay on the saved development split without loading the policy or DINO')
-    parser.add_argument('--task-context-mode', choices=['auto', 'freeze', 'handover', 'dynamic'], default='auto',
-                        help='Freeze: highest-score task snapshot from the first observation, replace only on a strictly higher score; '
+    parser.add_argument('--task-context-mode', choices=['auto', 'freeze', 'stable', 'handover', 'dynamic'], default='auto',
+                        help='Stable: EMA scores, five supporting observations and 0.1 margin. Freeze: highest-score task snapshot from the first observation, replace only on a strictly higher score; '
                              'requires --task-estimator. Handover: legacy fixed snapshot. Auto: freeze with a human prefix, dynamic otherwise')
     parser.add_argument('--task-estimator', default=None,
-                        help='Training-only task-label probe NPZ; supplies snapshot scores in freeze mode and task diagnostics in all modes')
+                        help='Training-only task-label probe NPZ; supplies snapshot scores in stable/freeze modes and task diagnostics in all modes')
     parser.add_argument('--oracle-task-bank', default=None,
                         help='Privileged evaluation-only bank of GT-selected native task snapshots')
     parser.add_argument('--oracle-task-mode', choices=['none','repair','episode'], default='none',
@@ -1311,6 +1529,11 @@ def main(argv=None):
                         help="Run episodes in MuJoCo sim (default on).")
     parser.add_argument("--no-mujoco", dest="use_mujoco", action="store_false",
                         help="Skip MuJoCo evaluation (offline only).")
+    parser.add_argument('--physics-backend', choices=['mujoco', 'warp', 'warp-resident'], default='mujoco',
+                        help='mujoco: CPU reference; warp: GPU physics with CPU substep controllers; warp-resident: GPU physics and substep OSC.')
+    parser.add_argument('--warp-device', default='cuda:0', help='Warp CUDA device (after CUDA_VISIBLE_DEVICES).')
+    parser.add_argument('--warp-contact-capacity', type=int, default=256)
+    parser.add_argument('--warp-constraint-capacity', type=int, default=1024)
     parser.add_argument("--save-video", action="store_true", default=True,
                         help="Save 3-panel side-by-side video (default on).")
     parser.add_argument("--no-video", dest="save_video", action="store_false",
@@ -1369,7 +1592,95 @@ def main(argv=None):
                              "a display (X-forwarding or local monitor). Press "
                              "'q' or ESC to close the window.")
     parser.add_argument("--rotation-convention",choices=["libero","shortest"],default="libero",help="LIBERO positive-X axis-angle branch; shortest reproduces the old incompatible input representation")
+    noise_group = parser.add_argument_group('imprecise partner (eval/partner_noise.py; absolute-OSC partner only)')
+    noise_group.add_argument('--partner-noise-pos', type=float, default=0.0,
+        help='Marginal per-axis std (m) of an AR(1) offset on the partner\'s absolute position goal.')
+    noise_group.add_argument('--partner-noise-rot', type=float, default=0.0,
+        help='Marginal per-axis std (rad) of an AR(1) rotation offset on the partner\'s absolute orientation goal.')
+    noise_group.add_argument('--partner-noise-rho', type=float, default=0.95,
+        help='Per-step AR(1) correlation of the partner offset (0.95 at 20 Hz ~ 1 s time constant).')
+    switching_group = parser.add_argument_group('switching protocol (live X-VLA and ALIGN alternate; eval/switching.py)')
+    switching_group.add_argument('--protocol', choices=['handover', 'switching'], default='handover',
+        help='handover: dataset expert prefix then the policy (default). switching: X-VLA approach -> ALIGN grasp '
+             '-> X-VLA short move -> ALIGN; --switch-at is not used.')
+    switching_group.add_argument('--switching-xvla-checkpoint', default=None,
+        help='X-VLA LIBERO snapshot/cache directory/repo ID (uses --hf-cache-dir, --xvla-tokenizer, --xvla-dtype, '
+             '--xvla-denoising-steps). Needs an environment with both runtimes, e.g. ~/.venvs/align-xvla.')
+    switching_group.add_argument('--switching-context', choices=['refresh', 'fixed', 'dynamic'], default=None,
+        help='refresh: re-snapshot the task context after X-VLA\'s return move; fixed: keep the turn-2 snapshot '
+             '(both with --task-context-mode handover); dynamic: never snapshot (--task-context-mode dynamic, the default then).')
+    switching_group.add_argument('--switching-schedule', choices=['full', 'no_return', 'xvla_grasp', 'live_handover'], default='full',
+        help='full: X-VLA approach -> ALIGN grasp -> X-VLA move -> ALIGN. Baselines: no_return (no X-VLA move; '
+             'ALIGN grasps and finishes) and xvla_grasp (X-VLA approaches and grasps, then ALIGN finishes). '
+             'live_handover: X-VLA acts live for exactly the turn-1 cap, then ALIGN finishes (no recorded prefix needed).')
+    switching_group.add_argument('--switching-first-steps', type=int, default=None,
+        help='Fixed turn-1 cap in steps from the episode start, instead of --switching-first-fraction of the recorded '
+             'partner length. With it, switching runs without --expert-data: each episode starts from the seeded reset '
+             'after --partner-settle-steps delta no-op steps (the native X-VLA contract).')
+    switching_group.add_argument('--partner-settle-steps', type=int, default=10,
+        help='Settling steps after a seeded reset when no recorded partner initial state exists (fixed-step switching).')
+    switching_group.add_argument('--switching-first-fraction', type=float, default=.4,
+        help='Turn 1 cap as a fraction of the estimated episode length (expert-data episode length).')
+    switching_group.add_argument('--switching-close-margin', type=int, default=10,
+        help='End turn 1 this many steps before X-VLA\'s queued gripper-close command.')
+    switching_group.add_argument('--switching-grasp-steps', type=int, default=10,
+        help='End turn 2 after ALIGN executes this many consecutive closed-gripper commands.')
+    switching_group.add_argument('--switching-return-steps', type=int, default=10,
+        help='Length of X-VLA\'s turn 3.')
+    switching_group.add_argument('--xvla-proprio-mode', choices=['author', 'measured'], default='author',
+        help='X-VLA proprioception convention for the live turns (see eval/eval_xvla_libero_native.py).')
+    code_group = parser.add_argument_group('task code (Phase 2 oracle-code interventions; eval/task_code.py)')
+    code_group.add_argument('--task-code', choices=TASK_CODES, default='correct',
+        help='What the POLICY is told: correct (true instruction), wrong (the donor task\'s instruction from '
+             '--task-code-donors; bag-text checkpoints only) or null (ACI task/execution slots hidden). The X-VLA '
+             'partner, the expert prefix and success always keep the true task.')
+    code_group.add_argument('--task-code-donors', default=DEFAULT_DONOR_MAP,
+        help='Pre-registered donor map (JSON: true instruction -> donor instruction; a derangement).')
+    code_group.add_argument('--cfg-weight', type=float, default=1.0,
+        help='Classifier-free guidance weight w (eps_null + w (eps_code - eps_null)); w != 1 needs --task-code '
+             'correct and a checkpoint trained with --task-context-dropout > 0. Default 1 (ordinary sampler).')
+    code_group.add_argument('--record-goal-matrix', action='store_true',
+        help='Evaluate all 10 LIBERO-Goal goals at reset and after every executed step; record per episode the '
+             'first step at which each held (goal_first_step; -1 = at reset, null = never).')
     args = parser.parse_args(argv)
+    try:
+        partner_noise_config = PartnerNoiseConfig(args.partner_noise_pos, args.partner_noise_rot,
+                                                  args.partner_noise_rho)
+    except ValueError as error:
+        parser.error(str(error))
+    if partner_noise_config.enabled and (args.policy_type != 'align' or args.replay_only):
+        parser.error('Partner noise applies to the partner turns of an ALIGN handover or switching rollout')
+    if args.protocol == 'switching':
+        if args.policy_type != 'align' or args.replay_only:
+            parser.error('Switching evaluates an ALIGN policy rollout with live X-VLA turns')
+        if not args.switching_xvla_checkpoint:
+            parser.error('--protocol switching requires --switching-xvla-checkpoint')
+        if args.task_context_mode not in ('handover', 'dynamic'):
+            parser.error('--protocol switching requires --task-context-mode handover or dynamic')
+        if args.switching_context is None:
+            args.switching_context = 'dynamic' if args.task_context_mode == 'dynamic' else 'refresh'
+        if (args.switching_context == 'dynamic') != (args.task_context_mode == 'dynamic'):
+            parser.error('--switching-context dynamic goes with --task-context-mode dynamic; '
+                         'refresh/fixed go with --task-context-mode handover')
+        if args.task_estimator or args.oracle_task_bank or args.oracle_task_mode != 'none':
+            parser.error('--protocol switching does not support task estimators or oracle context')
+        if args.physics_backend != 'mujoco':
+            parser.error('--protocol switching is supported with --physics-backend mujoco only')
+        if args.cameras not in (None, ['image', 'wrist_image']):
+            parser.error('--protocol switching needs cameras in order: image wrist_image')
+        if args.render_size != 256:
+            parser.error('--protocol switching runs live X-VLA, whose native LIBERO cameras are 256x256; use --render-size 256')
+        try:
+            SwitchingConfig(estimated_length=1, first_fraction=args.switching_first_fraction,
+                            close_margin=args.switching_close_margin, grasp_steps=args.switching_grasp_steps,
+                            return_steps=args.switching_return_steps, context=args.switching_context,
+                            schedule=args.switching_schedule, first_steps=args.switching_first_steps)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.switching_schedule == 'live_handover' and args.switching_first_steps is None and not args.expert_data:
+            parser.error('--switching-schedule live_handover needs --switching-first-steps or recorded --expert-data')
+        if args.partner_settle_steps < 0:
+            parser.error('--partner-settle-steps must be nonnegative')
     if not 0 <= args.switch_at <= 1 or args.max_steps < 1 or args.n_episodes < 1:
         parser.error('switch-at must be in [0,1]; max-steps and n-episodes must be positive')
     if args.replay_position_tolerance <= 0 or args.noise_std < 0:
@@ -1382,6 +1693,11 @@ def main(argv=None):
         del checkpoint
     else:
         saved_cfg = {}
+    try:
+        validate_task_code_args(args, saved_cfg)
+        donor_map = load_donor_map(args.task_code_donors) if args.task_code == 'wrong' else None
+    except ValueError as error:
+        parser.error(str(error))
     task_estimator = None
     if args.task_estimator:
         if not saved_cfg.get('task_context_config') or args.replay_only:
@@ -1409,22 +1725,71 @@ def main(argv=None):
         parser.error('Camera order differs from checkpoint training cameras')
     if saved_cfg.get('num_cameras', len(args.cameras)) != len(args.cameras):
         parser.error('Camera count differs from checkpoint training cameras')
+    split_prefix = resolve_split_prefix(args.split_prefix, args.data)
     try:
         episodes, episode_selection = select_evaluation_episodes(
-            list_episodes(args.data), saved_cfg, args.val_episodes, args.n_episodes, args.episode_set)
+            list_episodes(args.data), filter_split_prefix(saved_cfg, split_prefix),
+            args.val_episodes, args.n_episodes, args.episode_set)
     except ValueError as error:
         parser.error(str(error))
+    if split_prefix:
+        episode_selection['split_prefix'] = split_prefix
     if not episodes:
         parser.error('No episodes selected')
     if args.out_dir is None:
-        args.out_dir = (str(Path('eval/libero_results/xvla_libero') / str(args.switch_at))
-                        if args.policy_type == 'xvla' else
-                        str(Path(args.checkpoint).parent / f'eval_corrected_{args.switch_at}_{args.task_context_mode}'))
+        if args.policy_type == 'xvla':
+            args.out_dir = str(Path('eval/libero_results/xvla_libero') / str(args.switch_at))
+        elif args.protocol == 'switching':
+            args.out_dir = str(Path(args.checkpoint).parent / (
+                f'eval_switching_{args.switching_schedule}_{args.switching_context}_f{args.switching_first_fraction:g}_m{args.switching_close_margin}'
+                f'_g{args.switching_grasp_steps}_r{args.switching_return_steps}'))
+        else:
+            args.out_dir = str(Path(args.checkpoint).parent / f'eval_corrected_{args.switch_at}_{args.task_context_mode}')
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+    expert_path = args.expert_data or args.data
+    with h5py.File(expert_path, 'r') as source:
+        try:
+            expert_action_space = dataset_action_space(source)
+        except ValueError as error:
+            parser.error(str(error))
+        expert_source_meta = None
+        if args.expert_data and 'meta' in source and 'source' in source['meta']:
+            raw = source['meta']['source'][()]
+            raw = raw.decode() if isinstance(raw, bytes) else str(raw)
+            try:
+                expert_source_meta = json.loads(raw)
+            except ValueError:  # converted LeRobot datasets store a plain source name
+                expert_source_meta = raw
+    fixed_step_switching = args.protocol == 'switching' and args.switching_first_steps is not None and not args.expert_data
+    if args.protocol == 'switching' and expert_action_space != ABSOLUTE_OSC and not fixed_step_switching:
+        parser.error('--protocol switching needs --expert-data recorded in the evaluator reset path '
+                     '(absolute_osc, e.g. data/libero_goal_xvla_native.h5): its initial states and lengths')
+    if partner_noise_config.enabled and expert_action_space != ABSOLUTE_OSC:
+        parser.error('Partner noise perturbs absolute-OSC partner goals; use --expert-data recorded as absolute_osc')
+    if expert_action_space == ABSOLUTE_OSC:
+        if args.physics_backend != 'mujoco':
+            parser.error('Absolute-OSC expert data is supported with --physics-backend mujoco only')
+        if args.noise_std > 1e-4:
+            parser.error('Absolute-OSC expert actions are metres/radians; expert noise above 1e-4 is not supported')
+        if args.initial_states:
+            parser.error('Absolute-OSC expert data embeds its paired initial states; omit --initial-states')
     preflight_episodes = []
-    with h5py.File(args.data, 'r') as source:
+    with h5py.File(expert_path, 'r') as source, h5py.File(args.data, 'r') as base:
+        missing = [key for key in episodes if key not in source]
+        if missing:
+            parser.error(f'Expert data is missing selected episodes {missing}; pass a matching --val-episodes file')
         for key in episodes:
             group = source[key]
+            if expert_action_space == ABSOLUTE_OSC and 'initial_sim_state' not in group:
+                parser.error(f'{key}: absolute-OSC expert episodes must embed the initial_sim_state '
+                             'their commands were recorded from')
+            if args.expert_data:
+                try:
+                    texts = [json.loads(h5[key]['texts'][()])[0] for h5 in (source, base)]
+                except (KeyError, ValueError, IndexError):
+                    parser.error(f'{key}: expert and base datasets need a task text')
+                if texts[0] != texts[1]:
+                    parser.error(f'{key}: expert task text differs from --data')
             if any(camera not in group['frames'] for camera in args.cameras):
                 parser.error(f'{key}: dataset is missing a requested camera')
             n = len(group['actions'])
@@ -1441,25 +1806,51 @@ def main(argv=None):
                     group['initial_sim_state'][()] if 'initial_sim_state' in group else None, args.initial_states)
             except ValueError as error:
                 parser.error(str(error))
-            switch = args.max_steps if args.switch_at == 1 else int(n * args.switch_at)
-            if args.switch_at not in (0, 1) and switch >= args.max_steps:
-                parser.error(f'{key}: max-steps ends before requested handover')
-            try:
-                mode = context_handover_mode(args.task_context_mode, switch, args.switch_at == 1)
-            except ValueError as error:
-                parser.error(str(error))
+            if args.protocol == 'switching':
+                switch, mode = None, args.task_context_mode
+                first_cap = (args.switching_first_steps if args.switching_first_steps is not None
+                             else int(n * args.switching_first_fraction))
+                if first_cap >= args.max_steps:
+                    parser.error(f'{key}: max-steps ends before the first switching turn can end')
+            else:
+                switch = args.max_steps if args.switch_at == 1 else int(n * args.switch_at)
+                if args.switch_at not in (0, 1) and switch >= args.max_steps:
+                    parser.error(f'{key}: max-steps ends before requested handover')
+                try:
+                    mode = context_handover_mode(args.task_context_mode, switch, args.switch_at == 1)
+                except ValueError as error:
+                    parser.error(str(error))
             preflight_episodes.append(dict(episode=key, demonstration_steps=n, switch_step=switch,
                 context_mode=mode, initial_state_source=state_source,
                 demonstration_initial_state_available=state_source != 'captured seeded reset'))
+    if donor_map is not None or args.record_goal_matrix:
+        # The same instruction run_model_in_sim receives: traj["text"] = first element of the
+        # expert file's JSON texts list (--task-text is rejected with a wrong code).
+        with h5py.File(expert_path, 'r') as source:
+            try:
+                episode_instructions = [json.loads(source[key]['texts'][()])[0] for key in episodes]
+            except (KeyError, ValueError, IndexError, TypeError):
+                parser.error('--task-code wrong / --record-goal-matrix need a task text in every selected episode')
+        try:
+            if donor_map is not None:
+                donor_map.check_covers(episode_instructions)
+            if args.record_goal_matrix:
+                check_goal_matrix_tasks(episode_instructions)
+        except ValueError as error:
+            parser.error(str(error))
     from data.task_context_dataset import file_hash
-    peak_selection = bool(saved_cfg.get('task_context_config') and not args.replay_only and
-                          any(row['context_mode']=='freeze' for row in preflight_episodes))
+    peak_selection =bool(saved_cfg.get('task_context_config') and not args.replay_only and
+                          any(row['context_mode'] in ('freeze','stable') for row in preflight_episodes))
     if peak_selection and task_estimator is None:
-        parser.error('Highest-score freeze requires --task-estimator; use --task-context-mode handover for a fixed handover snapshot')
-    evaluation_protocol = dict(schema='align-libero-evaluation-v4', episode_selection=episode_selection,
+        parser.error('Stable/highest-score selection requires --task-estimator; use --task-context-mode handover for a fixed handover snapshot')
+    evaluation_protocol = dict(physics_backend=args.physics_backend,
+        warp_device=args.warp_device if args.physics_backend.startswith('warp') else None,
+        warp_contact_capacity=args.warp_contact_capacity if args.physics_backend.startswith('warp') else None,
+        warp_constraint_capacity=args.warp_constraint_capacity if args.physics_backend.startswith('warp') else None,
+        schema='align-libero-evaluation-v4', episode_selection=episode_selection,
         replay_filters_policy_episodes=False,
         stop_on_task_success=True,
-        task_snapshot_selection=('highest_decoder_score' if peak_selection else
+        task_snapshot_selection=(('stable_decoder_evidence' if args.task_context_mode == 'stable' else 'highest_decoder_score') if peak_selection else
             'handover' if any(row['context_mode']=='handover' for row in preflight_episodes) else 'dynamic'),
         checkpoint_sha256=file_hash(args.checkpoint) if args.policy_type == 'align' else None,
         cameras=args.cameras, task_context_mode=args.task_context_mode,
@@ -1469,6 +1860,9 @@ def main(argv=None):
         replay_check='task predicate + mean and initial pre-action EEF error',
         replay_position_tolerance=args.replay_position_tolerance,
         initial_state='demonstration state when present; otherwise paired captured seeded reset',
+        expert_action_space=expert_action_space,
+        expert_data=(dict(path=args.expert_data, sha256=file_hash(args.expert_data), source=expert_source_meta)
+                     if args.expert_data else None),
         initial_states_sha256=file_hash(args.initial_states) if args.initial_states else None,
         task_estimator=(dict(path=args.task_estimator,sha256=file_hash(args.task_estimator),
             context_fingerprint=task_estimator.metadata['context_fingerprint'],
@@ -1477,6 +1871,28 @@ def main(argv=None):
             used_for_task_snapshot_selection=peak_selection,probabilities_calibrated=False)
             if task_estimator is not None else None),
         episodes=preflight_episodes)
+    evaluation_protocol['protocol'] = args.protocol
+    if args.protocol == 'switching':
+        evaluation_protocol['switching'] = dict(
+            turns=['xvla approach', 'align grasp', 'xvla return move', 'align to completion'],
+            xvla_checkpoint=args.switching_xvla_checkpoint, xvla_proprio_mode=args.xvla_proprio_mode,
+            context=args.switching_context, schedule=args.switching_schedule,
+            first_fraction=None if args.switching_first_steps is not None else args.switching_first_fraction,
+            first_steps=args.switching_first_steps,
+            partner_initial_state=('seeded reset + %d delta settling steps (no recorded partner rollout)' % args.partner_settle_steps
+                                   if fixed_step_switching else 'recorded partner rollout initial_sim_state'),
+            close_margin=args.switching_close_margin, grasp_steps=args.switching_grasp_steps,
+            return_steps=args.switching_return_steps,
+            estimated_length=('not used (fixed turn-1 cap in steps)' if args.switching_first_steps is not None
+                              else 'expert-data episode length (recorded X-VLA rollout)'),
+            success_credit='policy success = task completed during an ALIGN turn; X-VLA-turn completions are reported separately',
+            switch_at_used=False)
+        evaluation_protocol['task_snapshot_selection'] = f'switching_{args.switching_context}'
+        evaluation_protocol['switching']['turns'] = {
+            'full': ['xvla approach', 'align grasp', 'xvla return move', 'align to completion'],
+            'no_return': ['xvla approach', 'align grasp and completion (baseline)'],
+            'xvla_grasp': ['xvla approach and grasp', 'align to completion (baseline)'],
+            'live_handover': ['xvla acts for the fixed turn-1 cap', 'align to completion']}[args.switching_schedule]
     if task_oracle_bank is not None:
         evaluation_protocol.update(task_oracle=task_oracle_bank.provenance(args.oracle_task_mode),
             privileged=True, deployable=False, ground_truth_is_model_input=True,
@@ -1511,6 +1927,8 @@ def main(argv=None):
     print(f"  Checkpoint:  {args.checkpoint}")
     print(f"  Device:      {device}")
     print(f"  Noise std:   {args.noise_std}")
+    if partner_noise_config.enabled:
+        print(f"  Partner noise: {partner_noise_config.as_dict()}")
     print(f"  Cameras:     {args.cameras}")
 
     # Load model
@@ -1526,8 +1944,31 @@ def main(argv=None):
         print(f"  XVLA:        {model.metadata}")
     else:
         model, cfg = load_intention_model(args.checkpoint, device)
+    if model is not None:
+        try:
+            # Sets head.null_task_context / head.guidance_weight once for the whole run.
+            apply_task_code(model, args, donor_map)
+        except ValueError as error:
+            parser.error(str(error))
+        print(f"  Task code:   {args.task_code}; cfg weight {args.cfg_weight:g}"
+              + (f"; donors {donor_map.path} ({donor_map.sha256[:12]})" if donor_map is not None else ''))
     if task_estimator is not None:
         task_estimator.validate_branch(model.task_context)
+    switching_xvla = None
+    if args.protocol == 'switching':
+        pure_observation_policy = (getattr(model, 'task_context', None) is None
+            and getattr(model, 'intention_encoder', None) is None
+            and not getattr(model, 'use_memory_bank', False)
+            and getattr(model, 'head_history_mode', 'mean') != 'full')
+        if getattr(model, 'task_context', None) is None and not pure_observation_policy:
+            parser.error('--protocol switching requires a task-context ALIGN checkpoint or a pure '
+                         'current-observation policy (no intent, memory or history stream)')
+        from eval.xvla_libero_adapter import XVLALiberoAdapter
+        switching_xvla = XVLALiberoAdapter(args.switching_xvla_checkpoint, device, cache_dir=args.hf_cache_dir,
+            tokenizer_path=args.xvla_tokenizer, dtype=args.xvla_dtype,
+            denoising_steps=args.xvla_denoising_steps)
+        evaluation_protocol['switching']['xvla_metadata'] = switching_xvla.metadata
+        print(f"  Switching X-VLA: {switching_xvla.metadata['checkpoint']} ({args.switching_context} context)")
     chunk_size = cfg["chunk_size"]
     print(f"  Chunk (K):   {chunk_size}")
     print(f"  Head:        {cfg.get('head_type', 'mamba')}")
@@ -1554,6 +1995,12 @@ def main(argv=None):
         if args.libero_suite is None:
             args.libero_suite = "libero_spatial"  # fallback
         print(f"  Auto-detected suite: {args.libero_suite}")
+    goal_matrix = None
+    if args.record_goal_matrix:
+        if args.libero_suite != 'libero_goal':
+            parser.error('--record-goal-matrix covers the 10 LIBERO-Goal tasks; use --libero-suite libero_goal')
+        goal_matrix = GoalMatrix.from_bddl(args.libero_suite, LIBERO_GOAL_INSTRUCTIONS, get_bddl_path)
+        print(f'  Goal matrix: {len(goal_matrix.goals)} LIBERO-Goal goals evaluated every step')
 
     print(f'  Episodes: {len(episodes)} ({episode_selection["source"]})')
 
@@ -1613,9 +2060,9 @@ def main(argv=None):
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
     for ep_idx, ep_key in enumerate(episodes):
-        traj = load_trajectory(args.data, ep_key, args.cameras)
+        traj = load_trajectory(expert_path, ep_key, args.cameras)
         if traj is None:
-            continue
+            raise ValueError(f'{ep_key}: cannot load expert trajectory from {expert_path}')
         # Find a matching LIBERO task
         task_name = traj.get("text", ep_key)
         if task_list and task_name not in task_list:
@@ -1635,6 +2082,11 @@ def main(argv=None):
 
         episode_seed = episode_random_seed(args.seed,ep_key)
         seed_episode(episode_seed)
+        if args.physics_backend == 'warp':
+            from eval.warp_backend import enable_robosuite_warp
+            enable_robosuite_warp(device=args.warp_device,
+                                  nconmax=args.warp_contact_capacity,
+                                  njmax=args.warp_constraint_capacity)
         try:
             if OffScreenRenderEnv is None:
                 raise ImportError("OffScreenRenderEnv not available")
@@ -1651,6 +2103,12 @@ def main(argv=None):
         except Exception as e:
             raise RuntimeError(f'{ep_key}: failed to create LIBERO environment') from e
 
+        if args.physics_backend == 'warp-resident':
+            from eval.warp_vector_env import WarpLiberoEnv
+            env = WarpLiberoEnv(env, device=args.warp_device,
+                               nconmax=args.warp_contact_capacity,
+                               njmax=args.warp_constraint_capacity)
+
         # Pair both runs from exactly the same simulator state. A seeded reset
         # without a recorded state is explicitly not claimed to be the original demo.
         seed_episode(episode_seed)
@@ -1661,6 +2119,13 @@ def main(argv=None):
             ep_key, traj['initial_sim_state'], args.initial_states)
         if initial_sim_state is None:
             initial_sim_state = np.asarray(env.get_sim_state()).copy()
+            if fixed_step_switching and args.partner_settle_steps:
+                # Native X-VLA contract: settle in delta mode before the partner acts. Both the diagnostic
+                # replay and the rollout then start from this post-settling state.
+                for _ in range(args.partner_settle_steps):
+                    env.step(np.array([0., 0., 0., 0., 0., 0., -1.]))
+                initial_sim_state = np.asarray(env.get_sim_state()).copy()
+                initial_state_source = (f'{initial_state_source} + {args.partner_settle_steps} delta no-op settling steps')
         # Expert replay verification runs even with --no-video.
         t0 = time.time()
         replay_result = run_replay_in_sim(
@@ -1676,6 +2141,7 @@ def main(argv=None):
                 rotation_convention=args.rotation_convention,
                 initial_sim_state=initial_sim_state,
                 record_frames=args.save_video,
+                expert_action_space=expert_action_space,
             )
         t_replay = time.time() - t0
         replay_check = assess_expert_replay(replay_result, args.replay_position_tolerance)
@@ -1712,6 +2178,25 @@ def main(argv=None):
         seed_episode(episode_seed)
         if hasattr(env,"seed"):env.seed(episode_seed)
         # ── Run 2: Model rollout in sim ──
+        switching = None
+        if switching_xvla is not None:
+            from eval.eval_xvla_libero_native import NativeChunkPolicy
+            xvla_text = args.task_text if args.task_text is not None else traj["text"]
+            if xvla_text.strip().lower() != task_name.replace('_', ' ').strip().lower():
+                raise ValueError(f'{ep_key}: X-VLA instruction {xvla_text!r} does not match task {task_name!r}')
+            switching = SwitchingController(SwitchingConfig(
+                estimated_length=len(traj['actions']), first_fraction=args.switching_first_fraction,
+                close_margin=args.switching_close_margin, grasp_steps=args.switching_grasp_steps,
+                return_steps=args.switching_return_steps, context=args.switching_context,
+                schedule=args.switching_schedule, first_steps=args.switching_first_steps),
+                NativeChunkPolicy(switching_xvla, args.xvla_proprio_mode), xvla_text)
+        # Only the policy's text changes with the task code; partner, prefix and success keep the true task.
+        true_task_text = args.task_text if args.task_text is not None else traj["text"]
+        policy_text, policy_task_text = policy_task_texts(args.task_code, true_task_text, donor_map)
+        if not model_uses_task_text(model):
+            policy_task_text = None
+        if args.task_code != 'correct':
+            print(f"    Task code {args.task_code}: policy told {policy_task_text!r} (true task {true_task_text!r})")
         t0 = time.time()
         ep_timing_log = [] if args.save_timing else None
         model_result = run_model_in_sim(
@@ -1738,7 +2223,7 @@ def main(argv=None):
             debug=args.debug,
             live_view=args.live_view,
             rotation_convention=args.rotation_convention,
-            task_text=args.task_text if args.task_text is not None else traj["text"],
+            task_text=policy_text,
             task_context_mode=args.task_context_mode,
             initial_sim_state=initial_sim_state,
             record_frames=args.save_video,
@@ -1746,7 +2231,18 @@ def main(argv=None):
             actual_task_name=task_name,
             task_context_oracle=(task_oracle_bank.episode(ep_key,task_name,args.oracle_task_mode)
                                  if task_oracle_bank is not None else None),
+            expert_action_space=expert_action_space,
+            switching=switching,
+            partner_offsets=(partner_noise_offsets(partner_noise_config, args.max_steps,
+                                                         partner_noise_seed(args.seed, ep_key))
+                                   if partner_noise_config.enabled else None),
+            goal_monitor=goal_matrix,
         )
+        if goal_matrix is not None:
+            # The true task's row must reproduce the evaluator's own success predicate.
+            check_goal_matrix_true_task(model_result['goal_first_step'], task_name, model_result['first_success_step'])
+            print(f"    Goal matrix: {goal_matrix.evaluations} evaluations, {goal_matrix.seconds * 1e3:.1f} ms; reached "
+                  f"{ {k: v for k, v in model_result['goal_first_step'].items() if v is not None} }")
         if ep_timing_log is not None:
             all_timing_logs.append({"episode": ep_key, "timing": ep_timing_log})
         t_model = time.time() - t0
@@ -1769,12 +2265,17 @@ def main(argv=None):
               f"EEF err: {model_error_display}  ({t_model:.1f}s)  "
               f"switch at step {switch_step}  "
               f"Success: {model_result['success']}  ")
+        if model_result['switching'] is not None:
+            for turn in model_result['switching']['turns']:
+                extra = {k: v for k, v in turn.items() if k not in ('turn', 'actor', 'start', 'end', 'steps', 'reason')}
+                print(f"    Turn {turn['turn']} {turn['actor']:5s} steps {turn['start']}-{turn['end']} "
+                      f"({turn['reason']}) {extra if extra else ''}")
         if model_result['task_context_selection'] is not None:
             selected = model_result['task_context_selection']
             if selected['strategy'].startswith('oracle_'):
                 print(f'    PRIVILEGED task oracle: {selected["strategy"]}, replaced={selected["replaced"]}, source={selected["source_step"]}')
             else:
-                print(f'    Highest-score task snapshot: observation {selected["selected_step"]}, '
+                print(f'    Selected task snapshot: observation {selected["selected_step"]}, '
                       f'score={selected["selected_score"]}, records={len(selected["updates"])}')
         if model_result['task_estimation'] is not None:
             task_summary = model_result['task_estimation']
@@ -1789,7 +2290,7 @@ def main(argv=None):
         # Diagnostic: action magnitude comparison
         mag_model = model_result.get("action_magnitude_model", 0.0)
         mag_dataset = model_result.get("action_magnitude_dataset", 0.0)
-        if mag_dataset > 0:
+        if mag_dataset is not None and mag_dataset > 0:
             scale_ratio = mag_model / mag_dataset
             print(f"    Action magnitudes: model={mag_model:.4f}  "
                   f"dataset={mag_dataset:.4f}  ratio={scale_ratio:.3f}")
@@ -1805,7 +2306,10 @@ def main(argv=None):
             position_errors=model_result['errors'],
             replay_position_errors=replay_result['errors'],
             initial_sim_state=initial_sim_state,
-            switch_step=model_result['switch_step'])
+            switch_step=model_result['switch_step'],
+            step_actor=model_result['step_actor'], absolute_rows=model_result['absolute_rows'],
+            turn_starts=np.asarray([t['start'] for t in (model_result['switching'] or {}).get('turns', [])], dtype=np.int64),
+            turn_actors=np.asarray([t['actor'] for t in (model_result['switching'] or {}).get('turns', [])], dtype='U6'))
         if model_result['task_estimation_trace'] is not None:
             model_result['task_estimation_trace'].save(Path(args.out_dir)/f'{ep_key}_task_estimates')
 
@@ -1829,6 +2333,7 @@ def main(argv=None):
                     out_path=video_path,
                     fps=20,
                     switch_step=switch_step,
+                    turns=(model_result['switching'] or {}).get('turns'),
                 )
                 print(f"    Video: {video_path}")
             except Exception as e:
@@ -1863,11 +2368,20 @@ def main(argv=None):
                     # if len(traj["actions"]) == len(t_arr):
                     ax.plot(t_arr, replay_result["expert_actions"][:, i],
                             label="replay_sim", color="C2", alpha=0.6)
-                    ax.axvline(x=switch_step, color='red', linestyle='--')
+                    if model_result['switching'] is not None:
+                        for turn in model_result['switching']['turns']:
+                            if turn['start'] > 0:
+                                ax.axvline(x=turn['start'], color='red', linestyle='--')
+                            if turn['actor'] == 'xvla':
+                                ax.axvspan(turn['start'], turn['end'], color='gray', alpha=.1)
+                    else:
+                        ax.axvline(x=switch_step, color='red', linestyle='--')
                     ax.set_ylabel(f"action_{name}")
                     ax.legend()  
                 axes[0].set_title(
-                    f"{ep_key} — {task_name} (switch at t={switch_step})"
+                    f"{ep_key} — {task_name} " + (
+                        '(turns at t=' + ', '.join(str(t['start']) for t in model_result['switching']['turns']) + ')'
+                        if model_result['switching'] is not None else f"(switch at t={switch_step})")
                 )
                 axes[-1].set_xlabel("timestep")      
                 fig.tight_layout()
@@ -1901,8 +2415,11 @@ def main(argv=None):
             "task_estimation": model_result['task_estimation'],
             "replay_check": replay_check,
             "status": 'evaluated',
-            "mean_error_after_handover": (float(np.mean(model_errors[switch_step:]))
-                                          if len(model_errors) > switch_step else None),
+            "switching": model_result['switching'],
+            "partner_noise": model_result['partner_noise'],
+            "mean_error_after_handover": _error_after_handover(model_errors, switch_step, model_result['switching']),
+            "policy_task_text": policy_task_text,
+            **({"goal_first_step": model_result['goal_first_step']} if goal_matrix is not None else {}),
         })
         progress_path = Path(args.out_dir) / "episode_results.json"
         progress_temporary = progress_path.with_suffix(".json.tmp")
@@ -1959,6 +2476,7 @@ def main(argv=None):
             "policy_metadata": getattr(model, "metadata", {}),
             "evaluation_args": vars(args),
             "evaluation_protocol": evaluation_protocol,
+            "task_code": task_code_summary(args, donor_map),
             "evaluation_kind": ('privileged oracle-context diagnostic' if task_oracle_bank is not None else
                                 'expert replay validation' if args.replay_only else 'policy rollout'),
             "evaluation_complete": evaluation_complete,
@@ -1982,6 +2500,7 @@ def main(argv=None):
             "diagnostic_success_rate": rate,
             "per_task_success": per_task_success,
             "task_estimation": summarize_task_estimation(mujoco_results),
+            "switching_summary": (summarize_switching(evaluated_results) if args.protocol == 'switching' else None),
             "episodes": mujoco_results,
             "aggregate": {
                 "mean_replay_err": float(np.mean(replay_errs)) if replay_errs else None,
@@ -1990,8 +2509,13 @@ def main(argv=None):
         }
         # Keep corrected protocol results separate from historical sidecars.
         summary_path = Path(args.out_dir) / 'result.json'
-        with open(summary_path, "w") as f:
+        # Atomic: a run killed mid-write leaves no truncated result.json (launchers treat it as finished).
+        summary_temporary = summary_path.with_suffix('.json.tmp')
+        with open(summary_temporary, "w") as f:
             json.dump(summary, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(summary_temporary, summary_path)
         print(f"\n  Summary written to: {summary_path}")
 
         quick_summary,quick_paths = write_evaluation_summary(summary_path)

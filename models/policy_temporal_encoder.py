@@ -14,7 +14,7 @@ class PolicyTemporalState:
 
 
 class PolicyTemporalEncoder(nn.Module):
-    def __init__(self, input_dim, token_dim, width=128, layers=1):
+    def __init__(self, input_dim, token_dim, width=128, layers=1, frame_config=None):
         super().__init__()
         from mamba_ssm import Mamba
         if any(not isinstance(x, int) or isinstance(x, bool) or x < 1
@@ -25,6 +25,23 @@ class PolicyTemporalEncoder(nn.Module):
             expand=2, layer_idx=i) for i in range(layers)])
         self.norms = nn.ModuleList([nn.LayerNorm(width) for _ in range(layers)])
         self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, token_dim))
+        # Optional plain per-frame projection trained end to end by the policy
+        # loss: the observer summary's architecture (CLS + 2x2 cells + state +
+        # time) without its task-contrastive teacher pretraining. Built last so
+        # the Mamba weights draw the same initial values with or without it.
+        self.frame = None
+        if frame_config is not None:
+            from models.task_context_teacher import DemonstrationSummary
+            if frame_config.get('width') != input_dim:
+                raise ValueError('Plain frame projection width must equal the policy temporal input width')
+            self.frame = DemonstrationSummary(frame_config['cameras'], frame_config['raw_dim'], frame_config['width'])
+
+    def project(self, slots, geometry, seconds):
+        """Frame inputs (TaskContextPolicyBranch.frame_inputs) -> B,T,input_dim."""
+        if self.frame is None:
+            raise ValueError('This policy temporal encoder reads the observer summary; it has no frame projection')
+        with torch.autocast(device_type=geometry.device.type, enabled=False):
+            return self.frame(slots.float(), geometry.float(), seconds.float())
 
     def forward(self, summaries, lengths):
         if summaries.ndim != 3 or lengths.shape != summaries.shape[:1]:

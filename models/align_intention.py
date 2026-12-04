@@ -81,6 +81,7 @@ class ALIGNIntentionModel(nn.Module):
         head_history_mode: str = "mean",
         task_context_bag_text: bool = False,
         task_context_strip_tokens: bool = False,
+        task_context_dropout: float = 0.,
         action_backbone: str = "unet",
         transformer_layers: int = 4,
         transformer_heads: int = 8,
@@ -143,6 +144,7 @@ class ALIGNIntentionModel(nn.Module):
         policy_temporal_mamba: bool = False,
         policy_temporal_width: int = 128,
         policy_temporal_layers: int = 1,
+        policy_temporal_input: str = "observer_summary",
         task_context_source: str = "student",
         transformer_two_block_loop: bool = False,
     ):
@@ -207,6 +209,14 @@ class ALIGNIntentionModel(nn.Module):
             # With policy_temporal_mamba: baseline_*. Without it: bc_* (no context at all).
             raise ValueError('Stripped context needs a frozen pretrained student observer and ACI fusion, '
                              'without bag text')
+        self.task_context_dropout = float(task_context_dropout)
+        if not 0. <= self.task_context_dropout < 1.:
+            raise ValueError('Task-context dropout must be in [0, 1)')
+        if self.task_context_dropout and (self.task_context_strip_tokens or task_context_fusion != 'aci'
+                or not (task_context_checkpoint or task_context_config)):
+            # Condition dropout hides the task/execution slots of an ACI head;
+            # baseline_*/bc_* heads never see them, and other fusions cannot mask.
+            raise ValueError('Task-context dropout requires ACI fusion with task/execution context slots')
         self.task_context = None
         if task_context_checkpoint or task_context_config:
             if use_intent_tokens or (use_text and not task_context_bag_text) or intent_future_weight or head_type not in ('diffusion', 'flow_matching'):
@@ -230,6 +240,15 @@ class ALIGNIntentionModel(nn.Module):
         self.policy_temporal_mamba = bool(policy_temporal_mamba)
         self.policy_temporal_width = policy_temporal_width
         self.policy_temporal_layers = policy_temporal_layers
+        # What the policy temporal Mamba reads per frame: the observer's frozen,
+        # teacher-trained summary ('observer_summary', historical default), or a
+        # plain projection of the same inputs trained end to end by the policy
+        # loss ('plain'), owned by the policy temporal encoder.
+        if policy_temporal_input not in ('observer_summary', 'plain'):
+            raise ValueError('Unknown policy temporal input')
+        if policy_temporal_input == 'plain' and not policy_temporal_mamba:
+            raise ValueError('A plain policy temporal input requires the policy temporal Mamba')
+        self.policy_temporal_input = policy_temporal_input
         self.policy_temporal_encoder = None
         if policy_temporal_mamba:
             if self.task_context is None or task_context_fusion != 'aci' or task_context_initialization != 'pretrained':
@@ -239,7 +258,9 @@ class ALIGNIntentionModel(nn.Module):
                 self.policy_temporal_encoder = PolicyTemporalEncoder(
                     self.task_context.config['summary_config']['width'],
                     self.task_context.config['encoder_config']['token_dim'],
-                    width=policy_temporal_width, layers=policy_temporal_layers)
+                    width=policy_temporal_width, layers=policy_temporal_layers,
+                    frame_config=(self.task_context.config['summary_config']
+                                  if policy_temporal_input == 'plain' else None))
         self.memory_temporal_cognitive = bool(memory_temporal_cognitive)
         self.memory_consolidation_key = memory_consolidation_key if use_memory_bank else 'perceptual'
         self.memory_merge_timestamp = memory_merge_timestamp
@@ -474,7 +495,8 @@ class ALIGNIntentionModel(nn.Module):
                 head_class = ACIContextDiffusionPolicyHead if self.head_type == 'diffusion' else ACIContextFlowMatchingPolicyHead
                 context_options.update(state_dim=self.state_dim, visual_token_dim=self.compressed_dim,
                     num_cameras=self.num_cameras, temporal_tokens=int(self.policy_temporal_mamba),
-                    strip_task_context=self.task_context_strip_tokens)
+                    strip_task_context=self.task_context_strip_tokens,
+                    task_context_dropout=self.task_context_dropout)
             objective_options = (dict(num_inference_steps=10,
                 num_train_timesteps=self.diffusion_train_steps,
                 loss_repeats=self.diffusion_loss_repeats,
@@ -746,7 +768,7 @@ class ALIGNIntentionModel(nn.Module):
                 if h_states_new.policy_temporal is None:
                     h_states_new.policy_temporal = self.policy_temporal_encoder.new_stream(len(robot_state))
                 temporal = self.policy_temporal_encoder.step(
-                    h_states_new.last_summary, h_states_new.policy_temporal)
+                    self.policy_temporal_frame(h_states_new), h_states_new.policy_temporal)
                 context = torch.cat([context, temporal], -2)
             h_new = context.flatten(1)
             if produce_intent:
@@ -861,11 +883,22 @@ class ALIGNIntentionModel(nn.Module):
     def context_sequence(self, patches, cls, states, lengths, timesteps):
         if self.policy_temporal_encoder is None:
             return self.task_context.sequence(patches, cls, states, lengths, timesteps)
-        summaries = self.task_context.summaries(patches, cls, states,
+        inputs = self.task_context.frame_inputs(patches, cls, states,
             timesteps / self.task_context.fps, lengths)
+        summaries = self.task_context.summary_from_inputs(*inputs)
         native = self.task_context.sequence_from_summaries(summaries, lengths)
-        temporal = self.policy_temporal_encoder(summaries, lengths)
+        temporal_input = (self.policy_temporal_encoder.project(*inputs)
+                          if self.policy_temporal_input == 'plain' else summaries)
+        temporal = self.policy_temporal_encoder(temporal_input, lengths)
         return torch.cat([native, temporal], -2)
+
+    def policy_temporal_frame(self, stream):
+        """Streaming counterpart of context_sequence's policy temporal input."""
+        if self.policy_temporal_input == 'plain':
+            if stream.last_frame is None:
+                raise ValueError('Observe a frame before stepping the policy temporal encoder')
+            return self.policy_temporal_encoder.project(*stream.last_frame)[:, 0]
+        return stream.last_summary
 
     def action_condition(self, visual, states, intent=None, text_emb=None):
         cond = self.intention_head(visual, states, intent)

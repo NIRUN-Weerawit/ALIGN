@@ -139,6 +139,7 @@ def load_intention_model(
         mamba_expand=cfg["mamba_expand"],
         task_context_bag_text=cfg.get("task_context_bag_text", False),
         task_context_strip_tokens=cfg.get("task_context_strip_tokens", False),
+        task_context_dropout=cfg.get("task_context_dropout", 0.),
         action_backbone=cfg.get("action_backbone", "unet"),
         transformer_layers=cfg.get("transformer_layers", 4),
         transformer_two_block_loop=cfg.get("transformer_two_block_loop", False),
@@ -174,6 +175,7 @@ def load_intention_model(
         policy_temporal_mamba=cfg.get('policy_temporal_mamba',False),
         policy_temporal_width=cfg.get('policy_temporal_width',128),
         policy_temporal_layers=cfg.get('policy_temporal_layers',1),
+        policy_temporal_input=cfg.get('policy_temporal_input','observer_summary'),
         # V4 args (default to False/0 for backward compat with V3 checkpoints)
         use_intent_tokens=cfg.get("use_intent_tokens", False),
         num_intent_tokens=cfg.get("num_intent_tokens", 2),

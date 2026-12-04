@@ -73,6 +73,9 @@ def source_provenance(root=ROOT):
     names = ['data/teacher_policy_context.py','models/context_aci_head.py','models/policy_temporal_encoder.py','models/flow_policy_config.py','models/task_text_encoder.py','models/vision_config.py','models/align_model.py','models/align_intention.py','models/intention_head.py','models/memory_bank.py',
         'data/multi_dataset.py','data/training_split.py','configs/splits/libero_goal_piper_384_44.json',
         'models/task_context_policy.py','models/task_context_observer.py','models/task_context_encoder.py',
+        # Defines DemonstrationSummary: the observer summary and, with
+        # --policy-temporal-input plain, the trained policy frame projection.
+        'models/task_context_teacher.py',
         'data/task_context_policy_dataset.py','training/train_intention.py','training/memory_resume.py','scripts/run_intention_ablation.py']
     return {'commit': subprocess.check_output(
         ['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
@@ -418,8 +421,10 @@ def evaluate_existing(out):
             policy_temporal_mamba=config.get('policy_temporal_mamba',False),
             policy_temporal_width=config.get('policy_temporal_width',128),
             policy_temporal_layers=config.get('policy_temporal_layers',1),
+            policy_temporal_input=config.get('policy_temporal_input','observer_summary'),
             task_context_bag_text=config.get("task_context_bag_text", False) and name.startswith(('context_', 'baseline_', 'bc_')),
             task_context_strip_tokens=config.get("task_context_strip_tokens", False),
+            task_context_dropout=config.get("task_context_dropout", 0.),
             action_backbone=config.get("action_backbone", "unet"),
             transformer_layers=config.get("transformer_layers", 4),
             transformer_two_block_loop=config.get("transformer_two_block_loop", False),
@@ -677,6 +682,12 @@ def parse_args(argv=None):
             or args.task_context_source != 'student'):
         parser.error('baseline_* variants require --policy-temporal-mamba, --task-context-fusion aci, '
                      'a frozen student observer and no bag text')
+    if not 0. <= args.task_context_dropout < 1.:
+        parser.error('--task-context-dropout must be in [0, 1)')
+    if args.task_context_dropout and (args.task_context_fusion != 'aci'
+            or not any(v.startswith('context_') for v in args.variants)):
+        parser.error('--task-context-dropout requires --task-context-fusion aci and a context_* variant '
+                     '(baseline_*/bc_* arms have no code to drop and ignore it)')
     from data.task_context_policy_dataset import validate_policy_temporal_arguments
     try:validate_policy_temporal_arguments(args)
     except ValueError as error:parser.error(str(error))
@@ -886,7 +897,7 @@ def main(argv=None):
                 continue
             if previous.get(key, legacy_defaults.get(key)) != manifest[key]:
                 raise ValueError(f"Resume configuration mismatch: {key}")
-        for key, default in dict(task_context_source='student', task_context_teacher_targets=None, task_context_teacher_provenance=None, policy_temporal_mamba=False, policy_temporal_width=128, policy_temporal_layers=1).items():
+        for key, default in dict(task_context_source='student', task_context_teacher_targets=None, task_context_teacher_provenance=None, policy_temporal_mamba=False, policy_temporal_width=128, policy_temporal_layers=1, task_context_dropout=0., policy_temporal_input='observer_summary').items():
             if previous.get(key, default) != manifest[key]:
                 raise ValueError(f'Resume policy temporal configuration mismatch: {key}')
         for key in ('task_context_checkpoint','task_context_split_manifest','task_context_trainable',
@@ -981,6 +992,8 @@ def main(argv=None):
             head_type=args.head_type, head_history_mode="full" if full_history else "mean",
             task_context_bag_text=args.task_context_bag_text and context,
             task_context_strip_tokens=stripped,
+            # Condition dropout applies to arms that have a code; stripped arms never see one.
+            task_context_dropout=args.task_context_dropout if context and not stripped else 0.,
             action_backbone=args.action_backbone,
             transformer_layers=args.transformer_layers, transformer_heads=args.transformer_heads,
             transformer_two_block_loop=args.transformer_two_block_loop,
@@ -1014,7 +1027,9 @@ def main(argv=None):
             memory_merge_timestamp=args.memory_merge_timestamp,
             policy_temporal_mamba=args.policy_temporal_mamba and not bc,
             policy_temporal_width=args.policy_temporal_width,
-            policy_temporal_layers=args.policy_temporal_layers)
+            policy_temporal_layers=args.policy_temporal_layers,
+            # bc_* has no Mamba, so it has no policy temporal input to choose.
+            policy_temporal_input='observer_summary' if bc else args.policy_temporal_input)
         # Cached training never uses the raw-image modules. Keep them off GPU.
         model.vision_encoder.requires_grad_(False)
         vision = model.vision_encoder
@@ -1051,6 +1066,8 @@ def main(argv=None):
                 saved = torch.load(Path(args.warm_start)/name/"intention_best.pt",map_location="cpu",weights_only=True)
             source = saved["model_state_dict"]
             own = model.state_dict()
+            from data.task_context_policy_dataset import check_policy_temporal_input_match
+            check_policy_temporal_input_match(model, saved['config'])
             future_compatible=(saved['config'].get('intent_future_horizons',[16,64])==args.intent_future_horizons)
             matched = {k:v for k,v in source.items() if k in own and own[k].shape==v.shape
                        and not k.startswith("vision_encoder.") and not k.endswith(("alpha_bar","sigma"))

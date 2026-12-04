@@ -28,6 +28,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from eval.xvla_libero_adapter import XVLALiberoAdapter, rotation6d_matrix
+from eval.partner_noise import PartnerNoiseConfig, apply_partner_noise, partner_noise_offsets, partner_noise_seed
 
 
 def episode_seed(base_seed, key):
@@ -168,7 +169,8 @@ class NativeChunkPolicy:
         return self.queue.popleft()
 
 
-def rollout(env, policy, obs, task_text, max_steps, frame_callback=None):
+def rollout(env, policy, obs, task_text, max_steps, frame_callback=None, action_offsets=None):
+    """``action_offsets`` (max_steps, 6): optional partner-noise offsets added to each executed goal."""
     actions, positions = [], []
     success = bool(env.check_success())
     initial_success = success
@@ -181,6 +183,8 @@ def rollout(env, policy, obs, task_text, max_steps, frame_callback=None):
             break
         positions.append(np.asarray(obs['robot0_eef_pos']).copy())
         action = policy.step(obs, task_text, env)
+        if action_offsets is not None:
+            action = apply_partner_noise(action, action_offsets[len(actions)])
         obs, reward, done, _ = env.step(action)
         actions.append(action.copy())
         if frame_callback:
@@ -231,6 +235,13 @@ def parser():
     p.add_argument('--settle-steps', type=int, default=10)
     p.add_argument('--proprio-mode', choices=['author', 'measured'], default='author',
                    help='Author: previous chunk final target; measured: LeRobot closed-loop pose')
+    p.add_argument('--partner-noise-pos', type=float, default=0.0,
+                   help='Imprecise-partner position-goal offset std (m); see eval/partner_noise.py')
+    p.add_argument('--partner-noise-rot', type=float, default=0.0,
+                   help='Imprecise-partner rotation-offset std (rad)')
+    p.add_argument('--partner-noise-rho', type=float, default=0.95, help='Partner-noise AR(1) correlation per step')
+    p.add_argument('--partner-noise-seed', type=int,
+                   help='Base seed for partner-noise offsets (default --seed); match the ALIGN evaluator\'s --seed')
     p.add_argument('--device', default='cuda')
     p.add_argument('--dtype', choices=['float32', 'bfloat16', 'float16'])
     p.add_argument('--out-dir', default='eval/libero_results/xvla_native_goal')
@@ -245,6 +256,8 @@ def main(argv=None):
         args.max_steps = 900 if args.libero_suite == 'libero_10' else 800
     if args.max_steps < 1 or args.settle_steps < 0:
         raise ValueError('max-steps must be positive and settle-steps nonnegative')
+    noise = PartnerNoiseConfig(args.partner_noise_pos, args.partner_noise_rot, args.partner_noise_rho)
+    noise_seed = args.seed if args.partner_noise_seed is None else args.partner_noise_seed
     # Set before importing MuJoCo/robosuite. Respect explicitly supplied settings.
     os.environ.setdefault('MUJOCO_GL', 'egl')
     os.environ.setdefault('PYOPENGL_PLATFORM', 'egl')
@@ -316,8 +329,10 @@ def main(argv=None):
                     observation['agentview_image'][::-1, ::-1],
                     observation['robot0_eye_in_hand_image']], axis=1))
             started = time.perf_counter()
+            offsets = (partner_noise_offsets(noise, args.max_steps, partner_noise_seed(noise_seed, key))
+                       if noise.enabled else None)
             outcome, trace = rollout(env, policy, obs, task.language, args.max_steps,
-                                     frame_callback if writer else None)
+                                     frame_callback if writer else None, offsets)
             # Save predictions as absolute EE6D for action/control audits.
             np.savez_compressed(output / f'{key}_chunks.npz',
                 chunks=np.asarray(policy.chunks, dtype=np.float32).reshape(-1, adapter.chunk_size, 20),

@@ -125,6 +125,55 @@ class PeakTaskSnapshot:
             updates=list(self.updates))
 
 
+class StableTaskSnapshot:
+    """Accept observed tokens after sustained, separated decoder evidence.
+
+    The first observation bootstraps the actor. Later snapshots require agreement
+    between instantaneous and EMA predictions for consecutive observations.
+    No ground-truth labels or averaged latent tokens enter policy conditioning.
+    """
+    def __init__(self, estimator, patience=5, ema_alpha=0.2, margin=0.1):
+        if patience < 1 or not 0 < ema_alpha <= 1 or not 0 <= margin < 1:
+            raise ValueError('Invalid stable snapshot settings')
+        self.estimator = estimator
+        self.patience, self.ema_alpha, self.margin = patience, ema_alpha, margin
+        self.ema = self.tokens = self.selected_step = self.selected_group = None
+        self.pending_group = None
+        self.count = 0
+        self.updates = []
+        self.selected_score = None
+
+    def observe(self, step, native_tokens):
+        probability = self.estimator.probabilities(native_tokens)
+        if probability.shape[0] != 1:
+            raise ValueError('Stable task selection requires one episode at a time')
+        p = probability[0]
+        self.ema = p.copy() if self.ema is None else (1-self.ema_alpha)*self.ema+self.ema_alpha*p
+        group = int(self.ema.argmax())
+        ordered = np.sort(self.ema)
+        gap = float(ordered[-1]-ordered[-2])
+        supported = int(p.argmax()) == group and gap >= self.margin
+        self.count = (self.count+1 if self.pending_group == group else 1) if supported else 0
+        self.pending_group = group if supported else None
+        updated = self.tokens is None or self.count >= self.patience
+        if updated:
+            self.tokens = native_tokens.detach().clone() if isinstance(native_tokens,torch.Tensor) else np.asarray(native_tokens).copy()
+            self.selected_step, self.selected_group = int(step), int(p.argmax())
+            self.selected_score = float(p[self.selected_group])
+            self.updates.append(dict(step=int(step),predicted_group=self.selected_group,
+                predicted_task=self.estimator.task_names[self.selected_group],score=self.selected_score))
+            self.count = 0
+        return self.tokens, dict(strategy='stable_decoder_evidence',updated=updated,
+            candidate_score=float(p.max()),selected_score=self.selected_score,
+            selected_step=self.selected_step,ema_margin=gap,support_count=self.count)
+
+    def summary(self):
+        return dict(strategy='stable_decoder_evidence',ground_truth_used=False,
+            probabilities_calibrated=False,patience=self.patience,ema_alpha=self.ema_alpha,
+            margin=self.margin,selected_step=self.selected_step,selected_score=self.selected_score,
+            updates=list(self.updates))
+
+
 class TaskEstimationTrace:
     """Compare a fixed probe with GT for reporting, after inference is complete."""
     def __init__(self, estimator, actual_task_name, switch_step, reference_steps, context_intervention=None):

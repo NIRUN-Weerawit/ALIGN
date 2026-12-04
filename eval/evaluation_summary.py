@@ -165,7 +165,9 @@ def build_evaluation_summary(report, trace_directory=None):
         complete=bool(report.get('evaluation_complete',len(rows)==requested)) and len(rows)==requested,
         coverage=dict(requested=requested,processed=len(rows),policy_evaluated=len(evaluated)),
         settings=dict(checkpoint=report.get('checkpoint'),seed=args.get('seed'),
-            expert_prefix_fraction=args.get('switch_at'),max_steps=args.get('max_steps'),
+            expert_prefix_fraction=None if protocol.get('protocol') == 'switching' else args.get('switch_at'),
+            switching=protocol.get('switching') if protocol.get('protocol') == 'switching' else None,
+            max_steps=args.get('max_steps'),
             stop_on_task_success=protocol.get('stop_on_task_success',False),
             task_snapshot_selection=protocol.get('task_snapshot_selection'),
             privileged_context=bool(protocol.get('task_oracle')),
@@ -242,7 +244,16 @@ def render_evaluation_summary(summary, detailed=True):
     if split and split.get('train_episodes',0):
         lines.append('Overall results include episodes used in training.')
     prefix=s['settings']['expert_prefix_fraction']
-    if prefix is not None:
+    sw=s['settings'].get('switching')
+    if sw:
+        cap = (f'at step {sw["first_steps"]}' if sw.get('first_steps') is not None
+               else f'at {100*sw["first_fraction"]:g}% of the estimated length')
+        first = (f'turn 1 ends exactly {cap}' if sw.get('schedule') == 'live_handover'
+                 else f'turn 1 ends {sw["close_margin"]} steps before X-VLA closes the gripper or {cap}')
+        lines.append(f'Setup: switching protocol, schedule={sw.get("schedule", "full")} (live X-VLA / ALIGN turns); context={sw["context"]}; '
+                     f'{first}; ALIGN grasp {sw["grasp_steps"]} closed steps; X-VLA return '
+                     f'{sw["return_steps"]} steps; {s["settings"]["max_steps"]} steps; seed={s["settings"]["seed"]}.')
+    elif prefix is not None:
         modes=s['settings']['task_context_modes']
         mode=next(iter(modes)) if len(modes)==1 else ', '.join(f'{k} ({v})' for k,v in modes.items()) or 'unrecorded'
         lines.append(f'Setup: {100*prefix:g}% expert prefix; context={mode}; '

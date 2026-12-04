@@ -42,6 +42,9 @@ class PolicyContextState:
     last_task: torch.Tensor | None = None
     last_summary: torch.Tensor | None = None
     policy_temporal: object = None
+    # (slots, geometry, seconds) of the last frame, each with a time axis of 1;
+    # the plain policy-temporal projection reads these instead of last_summary.
+    last_frame: tuple | None = None
 
 
 class TaskContextPolicyBranch(nn.Module):
@@ -97,7 +100,13 @@ class TaskContextPolicyBranch(nn.Module):
             self.observer.encoder.eval()
         return self
 
-    def summaries(self, patches, cls, state, seconds, lengths=None):
+    def frame_inputs(self, patches, cls, state, seconds, lengths=None):
+        """Per-frame summary inputs: normalized CLS + 2x2 cell slots, normalized
+        geometry (position, rotation columns, gripper) and elapsed seconds.
+
+        Shared by the observer's frozen summary and the policy's plain projection
+        (PolicyTemporalEncoder.project), so both read identical features.
+        """
         if state.shape[-1] != 7:
             raise ValueError("Context expects position + rotation vector + causal gripper")
         if lengths is not None:
@@ -106,11 +115,19 @@ class TaskContextPolicyBranch(nn.Module):
             cls = torch.where(valid[..., None, None], cls, 0.)
             state = torch.where(valid[..., None], state, 0.)
             seconds = torch.where(valid, seconds, 0.)
-        with torch.set_grad_enabled(torch.is_grad_enabled() and self.training and self.summary_trainable), torch.autocast(device_type=state.device.type, enabled=False):
+        # Inputs are frozen features and states: no parameters, so no graph.
+        with torch.autocast(device_type=state.device.type, enabled=False):
             slots = visual_slots(patches.float(), cls.float(), self.config["summary_config"]["cameras"])
             geometry = torch.cat([state[..., :3].float(), rotation_columns(state[..., 3:6].float()), state[..., 6:7].float()], -1)
             geometry = (geometry - self.observer.state_mean) / self.observer.state_std
-            return self.observer.summary(slots, geometry, seconds.float())
+        return slots, geometry, seconds.float()
+
+    def summary_from_inputs(self, slots, geometry, seconds):
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.training and self.summary_trainable), torch.autocast(device_type=geometry.device.type, enabled=False):
+            return self.observer.summary(slots, geometry, seconds)
+
+    def summaries(self, patches, cls, state, seconds, lengths=None):
+        return self.summary_from_inputs(*self.frame_inputs(patches, cls, state, seconds, lengths))
 
     def sequence(self, patches, cls, state, lengths, timesteps):
         summaries = self.summaries(patches, cls, state, timesteps / self.fps, lengths)
@@ -156,7 +173,8 @@ class TaskContextPolicyBranch(nn.Module):
     def step(self, patches, cls, state, cache=None):
         cache = self.new_stream(len(state)) if cache is None else cache
         seconds = state.new_full((len(state), 1), cache.recurrence.steps / self.fps)
-        summaries = self.summaries(patches[:, None], cls[:, None], state[:, None], seconds)[:, 0]
+        cache.last_frame = self.frame_inputs(patches[:, None], cls[:, None], state[:, None], seconds)
+        summaries = self.summary_from_inputs(*cache.last_frame)[:, 0]
         with torch.autocast(device_type=state.device.type, enabled=False):
             out = self.observer.encoder.step(summaries, cache.recurrence)
         cache.last_summary = summaries.detach()
@@ -292,7 +310,8 @@ class BagContextPolicyBranch(TaskContextPolicyBranch):
     def step(self, patches, cls, state, cache=None):
         cache = self.new_stream(len(state)) if cache is None else cache
         seconds = state.new_full((len(state),1),cache.recurrence.steps/self.fps)
-        cache.last_summary=self.summaries(patches[:,None],cls[:,None],state[:,None],seconds)[:,0]
+        cache.last_frame=self.frame_inputs(patches[:,None],cls[:,None],state[:,None],seconds)
+        cache.last_summary=self.summary_from_inputs(*cache.last_frame)[:,0]
         tokens=self.sequence_from_summaries(cache.last_summary[:,None],None)[:,0]
         cache.last_task=tokens[:,:-1].detach().clone()
         cache.recurrence.steps+=1

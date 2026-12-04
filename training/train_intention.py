@@ -367,6 +367,7 @@ def build_model(args, num_cameras, device):
         head_type=args.head_type,
         task_context_bag_text=args.task_context_bag_text,
         task_context_strip_tokens=getattr(args, 'task_context_strip_tokens', False),
+        task_context_dropout=getattr(args, 'task_context_dropout', 0.),
         action_backbone=args.action_backbone, transformer_layers=args.transformer_layers, transformer_heads=args.transformer_heads,
         transformer_two_block_loop=args.transformer_two_block_loop,
         head_d_model=args.head_d_model,
@@ -409,6 +410,7 @@ def build_model(args, num_cameras, device):
         policy_temporal_mamba=getattr(args,'policy_temporal_mamba',False),
         policy_temporal_width=getattr(args,'policy_temporal_width',128),
         policy_temporal_layers=getattr(args,'policy_temporal_layers',1),
+        policy_temporal_input=getattr(args,'policy_temporal_input','observer_summary'),
     )
     model = model.to(device)
     return model

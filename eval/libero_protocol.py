@@ -75,7 +75,7 @@ def select_evaluation_episodes(available, config, episode_file=None, limit=None,
 
 
 def context_handover_mode(requested, switch_step, expert_only=False):
-    if requested not in ('auto', 'freeze', 'handover', 'dynamic'):
+    if requested not in ('auto', 'freeze', 'stable', 'handover', 'dynamic'):
         raise ValueError('Unknown task context mode')
     if expert_only:
         return 'dynamic'

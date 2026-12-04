@@ -1,0 +1,13 @@
+{
+  "_comment": "Pre-registered wrong-task donor map for Phase 2 (docs/RESEARCH_PLAN_2026_12_04.md, section 4), used by eval/eval_libero_v4_trajectory.py --task-code wrong. Each key is a true LIBERO-Goal instruction; its value is the donor instruction the POLICY receives instead (the X-VLA partner, the expert prefix and success keep the true task). The map is a derangement: every donor is used exactly once and no task maps to itself. The bowl family cycles so a wrong code mostly changes only the destination. It is pre-registered and must not change after Phase 2 evaluation starts; result.json records its sha256 (task_code.donor_map_sha256). Keys starting with '_' are ignored by the loader.",
+  "put the bowl on the stove": "put the bowl on the plate",
+  "put the bowl on the plate": "put the bowl on top of the cabinet",
+  "put the bowl on top of the cabinet": "open the top drawer and put the bowl inside",
+  "open the top drawer and put the bowl inside": "put the bowl on the stove",
+  "put the wine bottle on top of the cabinet": "put the wine bottle on the rack",
+  "put the wine bottle on the rack": "put the wine bottle on top of the cabinet",
+  "turn on the stove": "push the plate to the front of the stove",
+  "push the plate to the front of the stove": "turn on the stove",
+  "open the middle drawer of the cabinet": "put the cream cheese in the bowl",
+  "put the cream cheese in the bowl": "open the middle drawer of the cabinet"
+}

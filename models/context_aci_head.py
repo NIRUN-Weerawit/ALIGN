@@ -117,11 +117,16 @@ class ACIConditioning:
     def __init__(self, *, cond_dim, state_dim, visual_token_dim, num_cameras,
                  context_tokens=4, context_dim=128, context_fusion='aci',
                  context_fusion_dim=128, history_size=1, temporal_tokens=0,
-                 strip_task_context=False, **kwargs):
+                 strip_task_context=False, task_context_dropout=0., **kwargs):
         if context_fusion != 'aci' or history_size != 1:
             raise ValueError('ACI requires aci fusion and a single current observation')
         if context_fusion_dim < 4 or context_fusion_dim % 4:
             raise ValueError('ACI attention width must be positive and divisible by four')
+        task_context_dropout = float(task_context_dropout)
+        if not 0. <= task_context_dropout < 1.:
+            raise ValueError('Task-context dropout must be in [0, 1)')
+        if task_context_dropout and strip_task_context:
+            raise ValueError('Task-context dropout needs task/execution slots; stripped heads have none')
         visual_dim = cond_dim - state_dim
         if visual_dim != num_cameras * 256 * visual_token_dim:
             raise ValueError('ACI requires camera-major 16x16 visual patch grids')
@@ -135,6 +140,18 @@ class ACIConditioning:
         self.context_tokens, self.context_dim = context_tokens, context_dim
         self.context_count, self.temporal_tokens = context_count, temporal_tokens
         self.strip_task_context = bool(strip_task_context)
+        # Condition dropout (Ho & Salimans, 2022): during training, each window
+        # independently hides its task + execution slots with this probability,
+        # exactly as baseline_*/bc_* heads always do. One network then holds the
+        # conditional and the unconditional (no-code) policy.
+        self.task_context_dropout = task_context_dropout
+        # Evaluation controls; not parameters, never saved in the state dict.
+        # null_task_context hides the code at inference (the "null code" arm).
+        # guidance_weight w: eps = eps_null + w * (eps_code - eps_null); w = 1 is
+        # the ordinary conditional sampler and costs no extra denoiser pass.
+        self.null_task_context = False
+        self.guidance_weight = 1.
+        self._guidance = None
         self.context_fusion, self.context_fusion_dim = context_fusion, context_fusion_dim
         self.unet = ACIUNet1D(state_dim=state_dim, visual_dim=visual_dim,
             visual_token_dim=visual_token_dim, num_cameras=num_cameras,
@@ -150,11 +167,29 @@ class ACIConditioning:
         if intent_emb is None or intent_emb.shape != (len(visual), self.context_count, self.context_dim):
             raise ValueError('ACI requires task tokens and one execution token')
         present = states.new_ones(len(states), 1, self.context_count)
-        if self.strip_task_context:
+        if self.strip_task_context or self.null_task_context:
             # baseline_*/bc_*: task and execution slots never enter attention;
             # only the policy temporal token(s), if any, remain as context.
             present[..., :self.context_tokens + 1] = 0
+        elif self.training and self.task_context_dropout:
+            # One draw per window, shared by every noise repeat of that window.
+            keep = torch.rand(len(states), 1, 1, device=states.device) >= self.task_context_dropout
+            present[..., :self.context_tokens + 1] = keep.to(present.dtype)
         return torch.cat([states, intent_emb.flatten(1)[:, None], visual, present], -1)
+
+    def _guided(self, predict, x_t, t, cond, visual_context=None, visual_kv=None):
+        output = predict(x_t, t, cond, visual_context=visual_context, visual_kv=visual_kv)
+        if self._guidance is None:
+            return output
+        weight, null_cond, null_kv = self._guidance
+        null = predict(x_t, t, null_cond, visual_kv=null_kv)
+        return null + weight * (output - null)
+
+    def predict_noise(self, x_t, t, cond, visual_context=None, visual_kv=None):
+        return self._guided(super().predict_noise, x_t, t, cond, visual_context, visual_kv)
+
+    def predict_velocity(self, x_t, t, cond, visual_context=None, visual_kv=None):
+        return self._guided(super().predict_velocity, x_t, t, cond, visual_context, visual_kv)
 
     def remove_context(self, cond, *, task=False, execution=False, temporal=False):
         """True attention masking, including slot embeddings and output biases."""
@@ -177,7 +212,25 @@ class ACIConditioning:
     def sample(self, cond, num_steps=None, visual_context=None):
         if visual_context is not None:
             raise ValueError('ACI packs observation/context tokens automatically; do not supply visual_context')
-        return super().sample(cond, num_steps=num_steps, visual_context=cond)
+        weight = float(self.guidance_weight)
+        if weight == 1.:
+            return super().sample(cond, num_steps=num_steps, visual_context=cond)
+        if not (weight >= 0. and weight < float('inf')):
+            raise ValueError('Guidance weight must be finite and nonnegative')
+        if self.strip_task_context or self.null_task_context:
+            raise ValueError('Guidance needs a task code; this head hides it')
+        if not self.task_context_dropout:
+            raise ValueError('Guidance needs a checkpoint trained with task-context dropout')
+        # Same observation, temporal token(s) and initial noise; only the task
+        # and execution slots are hidden for the unconditional estimate.
+        null_cond = self.remove_context(cond, task=True, execution=True).float()
+        with torch.autocast(device_type=cond.device.type, enabled=False):
+            null_kv = self.unet.prepare_visual_context(null_cond)
+        self._guidance = (weight, null_cond, null_kv)
+        try:
+            return super().sample(cond, num_steps=num_steps, visual_context=cond)
+        finally:
+            self._guidance = None
 
 
 class ACIContextDiffusionPolicyHead(ACIConditioning, DiffusionPolicyHead):
