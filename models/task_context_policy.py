@@ -45,6 +45,8 @@ class PolicyContextState:
     # (slots, geometry, seconds) of the last frame, each with a time axis of 1;
     # the plain policy-temporal projection reads these instead of last_summary.
     last_frame: tuple | None = None
+    # Policy-state frame inputs when the observer read a different (legacy t = 0) state.
+    last_policy_frame: tuple | None = None
 
 
 class TaskContextPolicyBranch(nn.Module):

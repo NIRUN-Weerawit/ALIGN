@@ -24,7 +24,8 @@ def evaluate_fixed_split(model, cfg, paths, batch_size, n_batches, device):
     partition = record.get('evaluation_partition', 'development')
     indices = [ds._episode_keys.index(k) for k in record[partition + '_episodes']]
     dataset = CachedEpisodes(ds, indices, cfg['chunk_size'], cfg['seed'] + 1000, False,
-        temporal_sampling='episode', supervision_points=cfg.get('supervision_points',16), chunk_size=cfg['chunk_size'])
+        temporal_sampling='episode', supervision_points=cfg.get('supervision_points',16), chunk_size=cfg['chunk_size'],
+        initial_gripper_state=cfg.get('initial_gripper_state', 'closed'))  # Missing key (older checkpoints): closed.
     loader = LimitedBatches(DataLoader(dataset, batch_size=batch_size, num_workers=0,
         collate_fn=collate_cached_segments), n_batches)
     args = SimpleNamespace(history_size=cfg['history_size'], chunk_size=cfg['chunk_size'], action_dim=7,

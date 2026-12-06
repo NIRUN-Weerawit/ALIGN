@@ -49,9 +49,9 @@ class MultiEpisodeDataset:
         dataset, local = self.locations[ep]
         return dataset._read_poses(local, start, length)
 
-    def _read_poses_gripper(self, ep, start, length):
+    def _read_poses_gripper(self, ep, start, length, **kwargs):
         dataset, local = self.locations[ep]
-        return dataset._read_poses_gripper(local, start, length)
+        return dataset._read_poses_gripper(local, start, length, **kwargs)
 
     def _read_actions(self, ep, start, length):
         dataset, local = self.locations[ep]

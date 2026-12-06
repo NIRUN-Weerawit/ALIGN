@@ -694,8 +694,8 @@ class ALIGNIntentionModel(nn.Module):
     # ----------------------------------------------------------------
     def encode_step(self, frames: torch.Tensor, robot_state: torch.Tensor,
                     h_states: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-                    produce_intent: bool = False, camera_mask=None, state_mask=None
-                    ):
+                    produce_intent: bool = False, camera_mask=None, state_mask=None,
+                    observer_state=None):
         """One step of encoding (inference).
 
         V3: returns (z_v_pooled, z_s, h_new, h_states_new)
@@ -708,6 +708,8 @@ class ALIGNIntentionModel(nn.Module):
             produce_intent: if True, read tokens on a fork after the observation
             camera_mask: optional (B,V) availability; masked cameras contribute no CLS/patch features
             state_mask: optional (B,) availability; masked state contributes no encoded features
+            observer_state: optional (B, 7) frozen-observer state when it differs from robot_state
+                (legacy t = 0 gripper); the policy state encoder and plain projection keep robot_state
 
         Returns:
             (z_v_pooled, z_s, h_new, h_states_new) or
@@ -725,6 +727,8 @@ class ALIGNIntentionModel(nn.Module):
         if state_mask is not None:
             state_visible = torch.as_tensor(state_mask,device=robot_state.device,dtype=torch.bool).reshape(-1,1)
             robot_state = torch.where(state_visible,robot_state,torch.zeros_like(robot_state))
+            if observer_state is not None:
+                observer_state = torch.where(state_visible,observer_state,torch.zeros_like(observer_state))
         z_s = self.state_encoder(robot_state)
         if state_visible is not None:z_s = z_s*state_visible
         V = self.num_cameras
@@ -763,7 +767,10 @@ class ALIGNIntentionModel(nn.Module):
             else:
                 h_new, h_states_new = result
         elif self.task_context is not None:
-            context, h_states_new = self.task_context.step(z_v_patches, z_v_cls, robot_state, h_states)
+            context, h_states_new = self.task_context.step(
+                z_v_patches, z_v_cls, robot_state if observer_state is None else observer_state, h_states)
+            h_states_new.last_policy_frame = None if observer_state is None else self.task_context.frame_inputs(
+                z_v_patches[:, None], z_v_cls[:, None], robot_state[:, None], h_states_new.last_frame[2])
             if self.policy_temporal_encoder is not None:
                 if h_states_new.policy_temporal is None:
                     h_states_new.policy_temporal = self.policy_temporal_encoder.new_stream(len(robot_state))
@@ -880,15 +887,22 @@ class ALIGNIntentionModel(nn.Module):
             self.task_context.text_payload=self.text_context_projection(value).reshape(len(texts),ec['tokens']+1,ec['token_dim'])
         return value
 
-    def context_sequence(self, patches, cls, states, lengths, timesteps):
+    def context_sequence(self, patches, cls, states, lengths, timesteps, observer_states=None):
+        """observer_states: frozen-observer states when they differ from the policy states
+        (legacy t = 0 gripper); only the policy-owned plain projection reads ``states``."""
+        observer_states = states if observer_states is None else observer_states
         if self.policy_temporal_encoder is None:
-            return self.task_context.sequence(patches, cls, states, lengths, timesteps)
-        inputs = self.task_context.frame_inputs(patches, cls, states,
+            return self.task_context.sequence(patches, cls, observer_states, lengths, timesteps)
+        inputs = self.task_context.frame_inputs(patches, cls, observer_states,
             timesteps / self.task_context.fps, lengths)
         summaries = self.task_context.summary_from_inputs(*inputs)
         native = self.task_context.sequence_from_summaries(summaries, lengths)
-        temporal_input = (self.policy_temporal_encoder.project(*inputs)
-                          if self.policy_temporal_input == 'plain' else summaries)
+        if self.policy_temporal_input == 'plain':
+            policy_inputs = inputs if observer_states is states else self.task_context.frame_inputs(
+                patches, cls, states, timesteps / self.task_context.fps, lengths)
+            temporal_input = self.policy_temporal_encoder.project(*policy_inputs)
+        else:
+            temporal_input = summaries
         temporal = self.policy_temporal_encoder(temporal_input, lengths)
         return torch.cat([native, temporal], -2)
 
@@ -897,7 +911,8 @@ class ALIGNIntentionModel(nn.Module):
         if self.policy_temporal_input == 'plain':
             if stream.last_frame is None:
                 raise ValueError('Observe a frame before stepping the policy temporal encoder')
-            return self.policy_temporal_encoder.project(*stream.last_frame)[:, 0]
+            frame = getattr(stream, 'last_policy_frame', None)
+            return self.policy_temporal_encoder.project(*(stream.last_frame if frame is None else frame))[:, 0]
         return stream.last_summary
 
     def action_condition(self, visual, states, intent=None, text_emb=None):

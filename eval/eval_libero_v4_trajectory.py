@@ -104,7 +104,7 @@ def summarize_task_success(episode_results):
         task: dict(counts, success_rate=counts["success_count"] / counts["n_episodes"])
         for task, counts in sorted(tasks.items())
     }
-from data.gripper_state import previous_gripper_commands, carry_gripper_state, executed_binary_gripper
+from data.gripper_state import previous_gripper_commands, carry_gripper_state, executed_binary_gripper, initial_gripper_value
 from eval.switching import XVLA as SWITCH_XVLA, SwitchingConfig, SwitchingController
 from eval.partner_noise import PartnerNoiseConfig, apply_partner_noise, partner_noise_offsets, partner_noise_seed
 from eval.expert_dataset import (ABSOLUTE_OSC, DELTA_OSC, dataset_action_space, dataset_gripper_from_simulator, osc_delta_mode,
@@ -167,6 +167,11 @@ def _live_view_close() -> None:
 # ================================================================
 # Trajectory loading
 # ================================================================
+
+def episode_policy_initial_gripper(traj: Dict, configured: float) -> float:
+    """Policy t = 0 previous command: the episode's measured/recorded value, else the checkpoint setting."""
+    return float(traj["states"][0, 6]) if traj.get("initial_gripper_recorded") else float(configured)
+
 
 def load_trajectory(h5_path: str, episode_key: str,
                      cameras: List[str]) -> Optional[Dict]:
@@ -232,6 +237,8 @@ def load_trajectory(h5_path: str, episode_key: str,
             "cam_name": cam_list[0] if len(cam_list) == 1 else cam_list,
             "initial_sim_state": (np.asarray(group['initial_sim_state'][()])
                                   if 'initial_sim_state' in group else None),
+            # states[0, 6] is measured/recorded rather than the 0.0 fallback.
+            "initial_gripper_recorded": "gripper" in group or "initial_gripper" in group.attrs,
         }
 
 
@@ -651,6 +658,7 @@ def run_model_in_sim(
     timing_log: Optional[List[Dict]] = None,
     live_view: bool = False,
     initial_gripper: float = 0.0,
+    observer_initial_gripper: Optional[float] = None,
     rotation_convention: str = "libero",
     task_text: Optional[str] = None,
     task_context_mode: str = "auto",
@@ -947,9 +955,15 @@ def run_model_in_sim(
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16,
                                                      enabled=device.type == "cuda"):
                 with sdpa_kernel(backends=[SDPBackend.MATH]):
+                    observer_state = {}
+                    if (intention_stream.timestep == 0 and getattr(model, 'task_context', None) is not None
+                            and observer_initial_gripper is not None and observer_initial_gripper != initial_gripper):
+                        # Frozen observer keeps its training-time t = 0 gripper; the policy reads initial_gripper.
+                        observer_state['observer_state'] = s_t.clone()
+                        observer_state['observer_state'][:, 6] = observer_initial_gripper
                     stream_out = intention_stream.observe(
                         f_t, s_t, produce_intent=should_infer,
-                        store_memory=not should_infer and peak_snapshot is None,
+                        store_memory=not should_infer and peak_snapshot is None, **observer_state,
                     )
             selection = None
             if peak_snapshot is not None:
@@ -1696,6 +1710,7 @@ def main(argv=None):
     try:
         validate_task_code_args(args, saved_cfg)
         donor_map = load_donor_map(args.task_code_donors) if args.task_code == 'wrong' else None
+        policy_initial_gripper = initial_gripper_value(saved_cfg)  # Missing key (older checkpoints): closed.
     except ValueError as error:
         parser.error(str(error))
     task_estimator = None
@@ -1872,6 +1887,9 @@ def main(argv=None):
             if task_estimator is not None else None),
         episodes=preflight_episodes)
     evaluation_protocol['protocol'] = args.protocol
+    evaluation_protocol['policy_initial_gripper'] = dict(state=saved_cfg.get('initial_gripper_state', 'closed'),
+        value=policy_initial_gripper, applies='episodes without a recorded gripper or initial_gripper attr',
+        observer='legacy expert-data value (closed fallback)')
     if args.protocol == 'switching':
         evaluation_protocol['switching'] = dict(
             turns=['xvla approach', 'align grasp', 'xvla return move', 'align to completion'],
@@ -2204,7 +2222,8 @@ def main(argv=None):
             model=model,
             device=device,
             expert_actions=traj["actions"],
-            initial_gripper=float(traj["states"][0, 6]),
+            initial_gripper=episode_policy_initial_gripper(traj, policy_initial_gripper),
+            observer_initial_gripper=float(traj["states"][0, 6]),
             expert_poses=traj["poses"] if traj["poses"] is not None else None,
             chunk_size=chunk_size,
             max_steps=args.max_steps,

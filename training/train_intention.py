@@ -502,6 +502,9 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
         transfer_event = stage_start() if getattr(args, 'profile_data_stages', False) else None
         frames_seg = torch.as_tensor(batch["frames_segment"]).to(device, non_blocking=True)  # (B, S, V, H, W, 3)
         states_seg = torch.as_tensor(batch["states_segment"]).to(device, dtype=torch.float32, non_blocking=True)  # (B, S, 7)
+        # Frozen-observer copy (legacy t = 0 gripper) when the policy's initial gripper input differs.
+        observer_states_seg = (torch.as_tensor(batch["observer_states_segment"]).to(device, dtype=torch.float32, non_blocking=True)
+                               if "observer_states_segment" in batch else None)
         actions_seg = torch.as_tensor(batch["actions_segment"]).to(device, dtype=torch.float32, non_blocking=True)  # (B, S, 7)
         future_state_targets=states_seg.detach() if future_weight else None
         stage_end('host_to_device_gpu_s', transfer_event)
@@ -567,6 +570,8 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
         if "observation_state_mask" in batch:
             state_visibility = torch.as_tensor(batch["observation_state_mask"],device=device,dtype=torch.bool)
             states_seg = torch.where(state_visibility[:,:,None],states_seg,torch.zeros_like(states_seg))
+            if observer_states_seg is not None:
+                observer_states_seg = torch.where(state_visibility[:,:,None],observer_states_seg,torch.zeros_like(observer_states_seg))
         _, _, state_dim = states_seg.shape
         z_s_all = model.state_encoder(
             states_seg.reshape(B * S, state_dim)
@@ -635,7 +640,7 @@ def train_v4_epoch(model, loader, optimizer, device, args, max_steps=0):
             if num_windows > 0 and getattr(model, 'task_context', None) is not None:
                 ticks = obs_ticks if obs_ticks is not None else batch['observation_timesteps']
                 from data.teacher_policy_context import policy_context_sequence
-                intent_sequence = policy_context_sequence(model, z_v_all, z_v_CLS_all, states_seg, seg_lens, ticks, batch)
+                intent_sequence = policy_context_sequence(model, z_v_all, z_v_CLS_all, states_seg, seg_lens, ticks, batch, observer_states_seg)
             elif num_windows > 0 and getattr(model, "intention_encoder", None) is not None:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     intent_sequence = model.intention_encoder.forward_sequence(
@@ -1157,6 +1162,8 @@ def validate(model, loader, device, args):
 
         frames_seg = torch.as_tensor(batch["frames_segment"]).to(device, non_blocking=True)  # (B, S, V, H, W, 3)
         states_seg = torch.as_tensor(batch["states_segment"]).to(device, dtype=torch.float32, non_blocking=True)  # (B, S, 7)
+        observer_states_seg = (torch.as_tensor(batch["observer_states_segment"]).to(device, dtype=torch.float32, non_blocking=True)
+                               if "observer_states_segment" in batch else None)
         target_seg = torch.as_tensor(batch["actions_segment"]).to(device, dtype=torch.float32, non_blocking=True)  # (B, S, 7)
         future_state_targets=states_seg.detach() if future_weight else None
 
@@ -1206,6 +1213,8 @@ def validate(model, loader, device, args):
         if "observation_state_mask" in batch:
             state_visibility = torch.as_tensor(batch["observation_state_mask"],device=device,dtype=torch.bool)
             states_seg = torch.where(state_visibility[:,:,None],states_seg,torch.zeros_like(states_seg))
+            if observer_states_seg is not None:
+                observer_states_seg = torch.where(state_visibility[:,:,None],observer_states_seg,torch.zeros_like(observer_states_seg))
         _, _, state_dim = states_seg.shape
         z_s_all = model.state_encoder(
             states_seg.reshape(B * S, state_dim)
@@ -1255,7 +1264,7 @@ def validate(model, loader, device, args):
             if num_windows > 0 and getattr(model, 'task_context', None) is not None:
                 ticks = obs_ticks if obs_ticks is not None else batch['observation_timesteps']
                 from data.teacher_policy_context import policy_context_sequence
-                intent_sequence = policy_context_sequence(model, z_v_all, z_v_CLS_all, states_seg, seg_lens, ticks, batch)
+                intent_sequence = policy_context_sequence(model, z_v_all, z_v_CLS_all, states_seg, seg_lens, ticks, batch, observer_states_seg)
             elif num_windows > 0 and getattr(model, "intention_encoder", None) is not None:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     intent_sequence = model.intention_encoder.forward_sequence(

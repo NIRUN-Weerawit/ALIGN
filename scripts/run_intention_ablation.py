@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from data.align_dataset import ALIGNDataset  # Re-exported for existing probe scripts.
 from data.multi_dataset import MultiEpisodeDataset, dataset_sources, open_datasets
+from data.gripper_state import INITIAL_GRIPPER_STATES
 from models.flow_policy_config import (add_flow_policy_arguments, flow_policy_options,
     validate_flow_policy_arguments, LEGACY_FLOW_DEFAULTS)
 from models.align_intention import ALIGNIntentionModel
@@ -117,7 +118,7 @@ def episode_split(dataset, seed, fraction):
 
 
 class CachedEpisodes(Dataset):
-    def __init__(self, dataset, episodes, length, seed, training, temporal_sampling="crop", supervision_points=16, chunk_size=8, observation_dropout_prob=0., drop_state_with_all_views=False, profile=False, gripper_transition_fraction=0.0, gripper_state_source="causal", teacher_targets=None):
+    def __init__(self, dataset, episodes, length, seed, training, temporal_sampling="crop", supervision_points=16, chunk_size=8, observation_dropout_prob=0., drop_state_with_all_views=False, profile=False, gripper_transition_fraction=0.0, gripper_state_source="causal", teacher_targets=None, initial_gripper_state="closed"):
         self.dataset, self.episodes = dataset, episodes
         self.teacher_targets = teacher_targets
         self.length, self.seed, self.training = length, seed, training
@@ -128,6 +129,7 @@ class CachedEpisodes(Dataset):
         self.profile = profile
         self.gripper_transition_fraction = gripper_transition_fraction
         self.gripper_state_source = gripper_state_source
+        self.initial_gripper_state = initial_gripper_state
 
     @property
     def epoch(self):
@@ -160,6 +162,12 @@ class CachedEpisodes(Dataset):
         frames = read_features(ep, start, length)
         poses = self.dataset._read_poses(ep, start, length)
         gripper = self.dataset._read_poses_gripper(ep, start, length)
+        observer_gripper = None
+        if self.initial_gripper_state != "closed" and self.gripper_state_source != "legacy_zero":
+            # Policy inputs use the configured t = 0 command; frozen observers keep their training input (closed).
+            observer_gripper = gripper
+            gripper = self.dataset._read_poses_gripper(ep, start, length,
+                initial_gripper=INITIAL_GRIPPER_STATES[self.initial_gripper_state])
         if self.gripper_state_source == "legacy_zero":
             gripper = np.zeros_like(gripper)
         states = np.concatenate([poses[:, :6], gripper[:, None]], axis=1)
@@ -177,6 +185,8 @@ class CachedEpisodes(Dataset):
                 anchors[np.concatenate([selected, uniform])] = True
         result = dict(frames_segment=frames, states_segment=states.astype(np.float32),
                     actions_segment=actions.astype(np.float32), segment_len=length)
+        if observer_gripper is not None:
+            result['observer_states_segment'] = np.concatenate([poses[:, :6], observer_gripper[:, None]], axis=1).astype(np.float32)
         if self.teacher_targets is not None:
             key = self.dataset._episode_keys[ep]
             result['teacher_task_tokens'] = self.teacher_targets[key].copy()
@@ -216,7 +226,7 @@ def collate_segments(items):
             arr = item[key]
             batch[index, :len(arr)] = arr
         result[key] = torch.from_numpy(batch)
-    for key in ("loss_anchor_mask","observation_timesteps","observation_camera_mask","observation_state_mask"):
+    for key in ("observer_states_segment","loss_anchor_mask","observation_timesteps","observation_camera_mask","observation_state_mask"):
         if key in items[0]:
             first = items[0][key]
             batch = np.zeros((len(items), length, *first.shape[1:]), dtype=first.dtype)
@@ -309,7 +319,7 @@ def atomic_json(path, value):
 
 def legacy_resume_defaults(previous):
     """Historical defaults shared by config restoration and compatibility checks."""
-    legacy_defaults = dict(task_context_bag_text=False, action_backbone="unet", transformer_layers=4, transformer_heads=8, transformer_two_block_loop=False, task_context_summary_trainable=False, task_context_lr=None, task_context_summary_lr=None, memory_temporal_cognitive=False, memory_consolidation_key='perceptual', memory_merge_timestamp='mean', max_val_batches=0, gripper_state_source="legacy_zero", gripper_transition_fraction=0.0, cameras=["image", "wrist_image"], validation_fraction=0.1,
+    legacy_defaults = dict(task_context_bag_text=False, action_backbone="unet", transformer_layers=4, transformer_heads=8, transformer_two_block_loop=False, task_context_summary_trainable=False, task_context_lr=None, task_context_summary_lr=None, memory_temporal_cognitive=False, memory_consolidation_key='perceptual', memory_merge_timestamp='mean', max_val_batches=0, gripper_state_source="legacy_zero", initial_gripper_state="closed", gripper_transition_fraction=0.0, cameras=["image", "wrist_image"], validation_fraction=0.1,
                            plain_history_size=4,
                            weight_decay=1e-4, grad_clip=1.0, mamba_output_dim=128,
                            mamba_d_state=16, mamba_d_conv=4, mamba_expand=2, temporal_sampling="crop",supervision_points=16,
@@ -379,6 +389,7 @@ def evaluate_existing(out):
     if manifest.get('task_context_teacher_provenance') != teacher_args.task_context_teacher_provenance:
         raise ValueError('Teacher provenance changed')
     data.gripper_state_source = manifest.get("gripper_state_source", "legacy_zero")
+    data.initial_gripper_state = manifest.get("initial_gripper_state", "closed")
     if manifest.get('task_context_matmul_tf32') is False:
         torch.backends.cuda.matmul.allow_tf32 = False  # Training validation ran without TF32.
     micro_batch_size = manifest.get('micro_batch_size') or manifest["batch_size"]
@@ -622,6 +633,10 @@ def parse_args(argv=None):
     parser.add_argument("--memory-bank-len", type=int, default=16)
     parser.add_argument("--gripper-state-source", choices=["causal", "legacy_zero"], default="causal",
                         help="Measured state or previous command; legacy_zero reproduces old ablation inputs")
+    parser.add_argument("--initial-gripper-state", choices=sorted(INITIAL_GRIPPER_STATES), default=None,
+                        help="Previous-command policy input at t = 0 when the data records none (LIBERO starts open). "
+                             "Default: open, or closed with --gripper-state-source legacy_zero (all-zero column). "
+                             "Runs without this setting used closed. Frozen observers always keep closed")
     parser.add_argument("--gripper-transition-fraction", type=float, default=0.0,
                         help="Fraction of episode training anchors reserved for actual gripper switches")
     parser.add_argument("--gripper-loss-weight", type=float, default=1.0)
@@ -645,6 +660,12 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.resume:
         args = restore_resume_arguments(parser, argv, args)
+    if args.initial_gripper_state is None:
+        # legacy_zero zeroes the whole previous-command column, t = 0 included: record what training sees.
+        args.initial_gripper_state = 'closed' if args.gripper_state_source == 'legacy_zero' else 'open'
+    elif args.gripper_state_source == 'legacy_zero' and args.initial_gripper_state != 'closed' and not args.resume:
+        # A resume keeps its saved value unchanged (immutable below); only new runs are checked.
+        parser.error('--gripper-state-source legacy_zero zeroes the gripper column; use --initial-gripper-state closed')
     try:
         dataset_sources(args.data, args.cache)
     except ValueError as error:
@@ -883,7 +904,7 @@ def main(argv=None):
                 raise ValueError(f'Resume configuration mismatch: {key}')
         legacy_defaults = legacy_resume_defaults(previous)
         for key in (*LEGACY_FLOW_DEFAULTS, "text_encoder_type","text_model_name","text_model_revision","text_max_length","vision_backbone","raw_dim","intent_future_weight","intent_future_horizons","intent_future_hidden_dim","freeze_intent_backbone",
-                    "gripper_state_source", "gripper_transition_fraction", "max_steps", "max_val_batches", "history_size", "plain_history_size", "chunk_size", "segment_length", "batch_size",
+                    "gripper_state_source", "initial_gripper_state", "gripper_transition_fraction", "max_steps", "max_val_batches", "history_size", "plain_history_size", "chunk_size", "segment_length", "batch_size",
                     "seed", "variants", "data", "cache", "cameras", "validation_fraction", "lr",
                     "weight_decay", "grad_clip", "head_type", "task_context_bag_text", "action_backbone", "transformer_layers", "transformer_heads", "transformer_two_block_loop", "state_dim", "compressed_dim",
                     "head_d_model", "mamba_output_dim", "mamba_d_state", "mamba_d_conv", "mamba_expand",
@@ -927,6 +948,7 @@ def main(argv=None):
     val_data = CachedEpisodes(dataset, val_eps, args.segment_length, args.seed + 1000, False, args.temporal_sampling,args.supervision_points,args.chunk_size, teacher_targets=teacher_targets)
     train_data.gripper_transition_fraction = args.gripper_transition_fraction
     train_data.gripper_state_source = val_data.gripper_state_source = args.gripper_state_source
+    train_data.initial_gripper_state = val_data.initial_gripper_state = args.initial_gripper_state
     train_data.profile = val_data.profile = args.profile_data_stages
     train_lengths = episode_lengths(dataset, train_eps, args.temporal_sampling, args.segment_length)
     micro_batch_size = args.micro_batch_size or args.batch_size

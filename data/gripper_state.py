@@ -3,6 +3,18 @@
 import numpy as np
 
 
+# Previous-command policy input at an episode's first observation (dataset units).
+INITIAL_GRIPPER_STATES = {"closed": 0.0, "open": 1.0}
+
+
+def initial_gripper_value(config):
+    """Configured t = 0 previous command; configs predating the setting used closed (0.0)."""
+    state = (config or {}).get("initial_gripper_state", "closed")
+    if state not in INITIAL_GRIPPER_STATES:
+        raise ValueError(f"Unknown initial_gripper_state {state!r}")
+    return INITIAL_GRIPPER_STATES[state]
+
+
 def previous_gripper_commands(actions, start=0, count=None,
                               initial_gripper=0.0, episode_start=0):
     """Return the last executed command, never the command being predicted.

@@ -499,11 +499,12 @@ class ALIGNDataset(Dataset):
         gripper = np.float32(self._read_gripper(ep_idx, t))
         return np.concatenate([pose, [gripper]], axis=0).astype(np.float32)
 
-    def _read_poses_gripper(self, ep_idx: int, start: int, count: int) -> np.ndarray:
+    def _read_poses_gripper(self, ep_idx: int, start: int, count: int, initial_gripper: float = 0.0) -> np.ndarray:
         """Read measured gripper state, falling back to the previous command.
 
         Handles the same cumulative-poses offset as `_read_poses` and pads
-        with the last known state at episode boundaries.
+        with the last known state at episode boundaries. initial_gripper is the
+        fallback's t = 0 value when the episode records no initial_gripper attr.
         """
         key = self._episode_keys[ep_idx]
         try:
@@ -515,7 +516,7 @@ class ALIGNDataset(Dataset):
                 abs_start = offset + start
                 arr = self._h5[f"{key}/gripper"]
         except KeyError:
-            return self._read_actions_gripper_col(ep_idx, start, count)
+            return self._read_actions_gripper_col(ep_idx, start, count, initial_gripper)
         chunk = np.asarray(arr[abs_start:abs_start + count], dtype=np.float32).reshape(-1)
         if len(chunk) < count:
             if len(chunk):
@@ -527,7 +528,7 @@ class ALIGNDataset(Dataset):
             )
         return chunk
 
-    def _read_actions_gripper_col(self, ep_idx: int, start: int, count: int) -> np.ndarray:
+    def _read_actions_gripper_col(self, ep_idx: int, start: int, count: int, initial_gripper: float = 0.0) -> np.ndarray:
         """Read last executed gripper commands as a causal state fallback.
 
         Returns zeros if the actions array has fewer than 7 columns.
@@ -546,7 +547,7 @@ class ALIGNDataset(Dataset):
             return np.zeros(count, dtype=np.float32)
         return previous_gripper_commands(
             arr, start=start, count=count, episode_start=offset,
-            initial_gripper=float(group.attrs.get("initial_gripper", 0.0)),
+            initial_gripper=float(group.attrs.get("initial_gripper", initial_gripper)),
         )
 
     def _read_text(self, ep_idx: int) -> str:

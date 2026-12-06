@@ -80,8 +80,9 @@ def replace_task_tokens(payload, reference, count):
     return torch.cat((task, payload[:, :, count:]), dim=-2)
 
 
-def policy_context_sequence(model, patches, cls, states, lengths, ticks, batch):
-    payload = model.context_sequence(patches, cls, states, lengths, ticks)
+def policy_context_sequence(model, patches, cls, states, lengths, ticks, batch, observer_states=None):
+    payload = (model.context_sequence(patches, cls, states, lengths, ticks) if observer_states is None else
+               model.context_sequence(patches, cls, states, lengths, ticks, observer_states=observer_states))
     if getattr(model, 'task_context_source', 'student') == 'teacher':
         if 'teacher_task_tokens' not in batch:
             raise ValueError('Teacher-conditioned policy requires episode teacher_task_tokens')

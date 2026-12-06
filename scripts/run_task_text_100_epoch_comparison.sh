@@ -16,6 +16,7 @@ common=(
   --data data/libero_goal.h5
   --cache data/libero_goal.dinov2
   --warm-start "$warm_start"
+  --initial-gripper-state closed  # the warm-start weights and the original arms predate the setting (closed)
   --epochs 100
   --max-steps 0
   --batch-size 2

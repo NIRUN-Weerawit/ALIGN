@@ -22,7 +22,7 @@ class IntentionStream:
         self.state = deque(maxlen=history_size)
 
     @torch.no_grad()
-    def observe(self, frames, robot_state, produce_intent=False, store_memory=False, camera_mask=None, state_mask=None):
+    def observe(self, frames, robot_state, produce_intent=False, store_memory=False, camera_mask=None, state_mask=None, observer_state=None):
         bank = getattr(self.model,"memory_module",None)
         # Cognitive raw writes need a readout even between action plans.
         produce_intent = produce_intent or (store_memory and getattr(bank,"_has_cognitive",False))
@@ -30,6 +30,7 @@ class IntentionStream:
         visibility = {}
         if camera_mask is not None:visibility['camera_mask'] = camera_mask
         if state_mask is not None:visibility['state_mask'] = state_mask
+        if observer_state is not None:visibility['observer_state'] = observer_state
         result = self.model.encode_step(frames, robot_state, self.cache,
                                         produce_intent=produce_intent,**visibility)
         visual, state, hidden, self.cache = result[:4]

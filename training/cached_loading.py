@@ -32,7 +32,7 @@ def collate_cached_segments(items):
             pad_s += time.perf_counter()-after
     result = dict(frames_segment=frames, segment_len=np.array([x['segment_len'] for x in items]),
                   texts=[x.get('text', '') for x in items])
-    for key in ('states_segment', 'actions_segment', 'loss_anchor_mask',
+    for key in ('states_segment', 'observer_states_segment', 'actions_segment', 'loss_anchor_mask',
                 'observation_timesteps', 'observation_camera_mask', 'observation_state_mask'):
         if key not in items[0]:
             continue

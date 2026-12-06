@@ -831,6 +831,11 @@ def main():
 
     # Load model
     model, cfg = load_intention_model(args.checkpoint, device)
+    from data.gripper_state import initial_gripper_value
+    if initial_gripper_value(cfg) != 0.:
+        # This evaluator builds the t = 0 policy state as closed and has no observer/policy state split.
+        raise SystemExit("Checkpoint was trained with initial_gripper_state != closed; "
+                         "evaluate it with eval/eval_libero_v4_trajectory.py")
     chunk_size = cfg["chunk_size"]
     print(f"  Chunk (K):   {chunk_size}")
     print(f"  Head:        {cfg.get('head_type', 'mamba')}")

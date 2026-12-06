@@ -15,6 +15,7 @@
 #   B_SPLIT [auto: split when GPUS has >1 id; 1 or 0 to force]  CHECKPOINT_STAGING_DIR [unset; runtime only]
 #   EXTRA_ARGS [unset; extra runner flags, e.g. runtime overrides; check_recipe.py sees them]
 #   MANIFEST_WAIT [3600 s: how long the B1 worker waits for the B0 worker's manifest]  POLL [30 s]
+#   INITIAL_GRIPPER_STATE [closed, as ctx10ns/twin; open differs from the reference and check_recipe.py flags it]
 #   DRY_RUN=1  print the jobs and commands only.   PRINT_ARGV=1  print the fresh argv per arm/seed (check_recipe.py).
 set -euo pipefail
 
@@ -37,6 +38,7 @@ DRY_RUN=${DRY_RUN:-0}
 PRINT_ARGV=${PRINT_ARGV:-0}
 MANIFEST_WAIT=${MANIFEST_WAIT:-3600}
 POLL=${POLL:-30}
+INITIAL_GRIPPER_STATE=${INITIAL_GRIPPER_STATE:-closed}
 read -r -a GPU_IDS <<< "$GPUS"
 read -r -a EXTRA <<< "${EXTRA_ARGS:-}"
 RUNTIME=("${EXTRA[@]}")
@@ -60,6 +62,9 @@ RECIPE=(
   --head-type diffusion --diffusion-train-steps 100 --diffusion-loss-repeats 4 --diffusion-clip-sample
   --compressed-dim 32 --head-d-model 256 --state-dim 64 --chunk-size 4 --history-size 1
   --gripper-state-source causal --selection-metric pos_mse
+  # ctx10ns/twin predate --initial-gripper-state (closed at t = 0). Resumed arms keep closed from their manifest, so
+  # fresh arms must match: change INITIAL_GRIPPER_STATE only for a factorial with no existing arm manifests.
+  --initial-gripper-state "$INITIAL_GRIPPER_STATE"
   --task-context-fusion aci --task-context-fusion-dim 128
   --task-context-checkpoint checkpoints/task_context_piper_384_epoch_sweep_20261125/observer_frozen.pt
   --task-context-split-manifest reports/task_context_piper_384_20261023/targets/manifest.json
