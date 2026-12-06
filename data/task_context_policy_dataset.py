@@ -111,6 +111,12 @@ def add_context_policy_arguments(parser):
     parser.add_argument('--policy-temporal-input', choices=('observer_summary', 'plain'), default='observer_summary',
         help="Per-frame input of the policy temporal Mamba: the observer's frozen teacher-trained summary, "
              'or a plain projection of the same inputs (CLS + 2x2 cells + state + time) trained by the policy loss')
+    parser.add_argument('--policy-temporal-recurrence', choices=('mamba', 'none'), default='mamba',
+        help="Blocks of the policy temporal encoder: Mamba (default), or 'none', the same residual stack with the "
+             "convolution and selective scan removed, so the token depends on the current frame's input only "
+             '(visual, state and elapsed time; see --policy-temporal-time) (ablation)')
+    parser.add_argument('--policy-temporal-time', choices=('on', 'off'), default='on',
+        help="'off' zeroes elapsed time in the policy temporal encoder's per-frame input (clock ablation)")
     parser.add_argument('--policy-warm-start', default=None, help='Copy shape-compatible common policy weights from an existing checkpoint; context weights remain from the observer')
 
 
@@ -129,6 +135,8 @@ def context_policy_options(model):
         policy_temporal_width=getattr(model, 'policy_temporal_width', 128),
         policy_temporal_layers=getattr(model, 'policy_temporal_layers', 1),
         policy_temporal_input=getattr(model, 'policy_temporal_input', 'observer_summary'),
+        policy_temporal_recurrence=getattr(model, 'policy_temporal_recurrence', 'mamba'),
+        policy_temporal_time=getattr(model, 'policy_temporal_time', True),
         task_context_strip_tokens=getattr(model, 'task_context_strip_tokens', False),
         task_context_dropout=getattr(model, 'task_context_dropout', 0.))
 
@@ -163,6 +171,11 @@ def check_policy_temporal_input_match(model, cfg):
     target = getattr(model, 'policy_temporal_input', 'observer_summary')
     if source != target:
         raise ValueError(f'Warm-start checkpoint policy temporal input is {source!r}, the target uses {target!r}')
+    # Mamba and per-frame blocks share in_proj/out_proj names and shapes; never mix them.
+    source = cfg.get('policy_temporal_recurrence', 'mamba')
+    target = getattr(model, 'policy_temporal_recurrence', 'mamba')
+    if source != target:
+        raise ValueError(f'Warm-start checkpoint policy temporal recurrence is {source!r}, the target uses {target!r}')
 
 
 def warm_start_policy(model, path):
@@ -198,6 +211,10 @@ def validate_policy_temporal_arguments(args):
         raise ValueError('Unfreezing context modules requires --task-context-checkpoint')
     if getattr(args, 'policy_temporal_input', 'observer_summary') == 'plain' and not args.policy_temporal_mamba:
         raise ValueError('--policy-temporal-input plain requires --policy-temporal-mamba')
+    if getattr(args, 'policy_temporal_recurrence', 'mamba') != 'mamba' and not args.policy_temporal_mamba:
+        raise ValueError('--policy-temporal-recurrence none requires --policy-temporal-mamba')
+    if getattr(args, 'policy_temporal_time', 'on') != 'on' and not args.policy_temporal_mamba:
+        raise ValueError('--policy-temporal-time off requires --policy-temporal-mamba')
     if args.policy_temporal_width < 1 or args.policy_temporal_layers < 1:
         raise ValueError('Policy temporal width/layers must be positive')
     if args.policy_temporal_mamba:

@@ -433,6 +433,8 @@ def evaluate_existing(out):
             policy_temporal_width=config.get('policy_temporal_width',128),
             policy_temporal_layers=config.get('policy_temporal_layers',1),
             policy_temporal_input=config.get('policy_temporal_input','observer_summary'),
+            policy_temporal_recurrence=config.get('policy_temporal_recurrence', 'mamba'),
+            policy_temporal_time=config.get('policy_temporal_time', True),
             task_context_bag_text=config.get("task_context_bag_text", False) and name.startswith(('context_', 'baseline_', 'bc_')),
             task_context_strip_tokens=config.get("task_context_strip_tokens", False),
             task_context_dropout=config.get("task_context_dropout", 0.),
@@ -918,7 +920,7 @@ def main(argv=None):
                 continue
             if previous.get(key, legacy_defaults.get(key)) != manifest[key]:
                 raise ValueError(f"Resume configuration mismatch: {key}")
-        for key, default in dict(task_context_source='student', task_context_teacher_targets=None, task_context_teacher_provenance=None, policy_temporal_mamba=False, policy_temporal_width=128, policy_temporal_layers=1, task_context_dropout=0., policy_temporal_input='observer_summary').items():
+        for key, default in dict(task_context_source='student', task_context_teacher_targets=None, task_context_teacher_provenance=None, policy_temporal_mamba=False, policy_temporal_width=128, policy_temporal_layers=1, task_context_dropout=0., policy_temporal_input='observer_summary', policy_temporal_recurrence='mamba', policy_temporal_time='on').items():
             if previous.get(key, default) != manifest[key]:
                 raise ValueError(f'Resume policy temporal configuration mismatch: {key}')
         for key in ('task_context_checkpoint','task_context_split_manifest','task_context_trainable',
@@ -1051,7 +1053,9 @@ def main(argv=None):
             policy_temporal_width=args.policy_temporal_width,
             policy_temporal_layers=args.policy_temporal_layers,
             # bc_* has no Mamba, so it has no policy temporal input to choose.
-            policy_temporal_input='observer_summary' if bc else args.policy_temporal_input)
+            policy_temporal_input='observer_summary' if bc else args.policy_temporal_input,
+            policy_temporal_recurrence='mamba' if bc else args.policy_temporal_recurrence,
+            policy_temporal_time=bc or args.policy_temporal_time == 'on')
         # Cached training never uses the raw-image modules. Keep them off GPU.
         model.vision_encoder.requires_grad_(False)
         vision = model.vision_encoder

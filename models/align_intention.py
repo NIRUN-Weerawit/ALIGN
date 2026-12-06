@@ -145,6 +145,8 @@ class ALIGNIntentionModel(nn.Module):
         policy_temporal_width: int = 128,
         policy_temporal_layers: int = 1,
         policy_temporal_input: str = "observer_summary",
+        policy_temporal_recurrence: str = "mamba",
+        policy_temporal_time: bool = True,
         task_context_source: str = "student",
         transformer_two_block_loop: bool = False,
     ):
@@ -249,6 +251,19 @@ class ALIGNIntentionModel(nn.Module):
         if policy_temporal_input == 'plain' and not policy_temporal_mamba:
             raise ValueError('A plain policy temporal input requires the policy temporal Mamba')
         self.policy_temporal_input = policy_temporal_input
+        # 'none' replaces the Mamba blocks by per-frame blocks (models/policy_temporal_encoder.PerFrameBlock): the
+        # recurrence ablation. The token then depends on the current frame only.
+        if policy_temporal_recurrence not in ('mamba', 'none'):
+            raise ValueError('Unknown policy temporal recurrence')
+        if policy_temporal_recurrence != 'mamba' and not policy_temporal_mamba:
+            raise ValueError('A policy temporal recurrence choice requires the policy temporal encoder')
+        self.policy_temporal_recurrence = policy_temporal_recurrence
+        # False zeroes elapsed time (the DemonstrationSummary clock features) in the policy temporal input only, so a
+        # per-frame ('none') token cannot read episode progress from a clock (clock ablation). Native observer slots
+        # keep real time.
+        if not policy_temporal_time and not policy_temporal_mamba:
+            raise ValueError('Removing the policy temporal clock requires the policy temporal encoder')
+        self.policy_temporal_time = bool(policy_temporal_time)
         self.policy_temporal_encoder = None
         if policy_temporal_mamba:
             if self.task_context is None or task_context_fusion != 'aci' or task_context_initialization != 'pretrained':
@@ -260,7 +275,8 @@ class ALIGNIntentionModel(nn.Module):
                     self.task_context.config['encoder_config']['token_dim'],
                     width=policy_temporal_width, layers=policy_temporal_layers,
                     frame_config=(self.task_context.config['summary_config']
-                                  if policy_temporal_input == 'plain' else None))
+                                  if policy_temporal_input == 'plain' else None),
+                    recurrence=policy_temporal_recurrence)
         self.memory_temporal_cognitive = bool(memory_temporal_cognitive)
         self.memory_consolidation_key = memory_consolidation_key if use_memory_bank else 'perceptual'
         self.memory_merge_timestamp = memory_merge_timestamp
@@ -895,24 +911,35 @@ class ALIGNIntentionModel(nn.Module):
             return self.task_context.sequence(patches, cls, observer_states, lengths, timesteps)
         inputs = self.task_context.frame_inputs(patches, cls, observer_states,
             timesteps / self.task_context.fps, lengths)
+        policy_inputs = None
+        if observer_states is not states and self.policy_temporal_input == 'plain':
+            policy_inputs = self.task_context.frame_inputs(patches, cls, states,
+                timesteps / self.task_context.fps, lengths)
         summaries = self.task_context.summary_from_inputs(*inputs)
         native = self.task_context.sequence_from_summaries(summaries, lengths)
-        if self.policy_temporal_input == 'plain':
-            policy_inputs = inputs if observer_states is states else self.task_context.frame_inputs(
-                patches, cls, states, timesteps / self.task_context.fps, lengths)
-            temporal_input = self.policy_temporal_encoder.project(*policy_inputs)
-        else:
-            temporal_input = summaries
-        temporal = self.policy_temporal_encoder(temporal_input, lengths)
+        temporal = self.policy_temporal_encoder(self.policy_temporal_inputs(inputs, summaries, policy_inputs), lengths)
         return torch.cat([native, temporal], -2)
+
+    def policy_temporal_inputs(self, inputs, summaries, policy_inputs=None):
+        """Per-frame input of the policy temporal encoder from frame_inputs (slots, geometry, seconds) and the
+        observer summaries computed from them. Without the clock, seconds are zero for this input only.
+        policy_inputs, when given, are frame_inputs of the policy states for the plain projection."""
+        if self.policy_temporal_input == 'plain' and policy_inputs is not None:
+            inputs = policy_inputs
+        if not self.policy_temporal_time:
+            slots, geometry, seconds = inputs
+            inputs = (slots, geometry, torch.zeros_like(seconds))
+        if self.policy_temporal_input == 'plain':
+            return self.policy_temporal_encoder.project(*inputs)
+        return summaries if self.policy_temporal_time else self.task_context.summary_from_inputs(*inputs)
 
     def policy_temporal_frame(self, stream):
         """Streaming counterpart of context_sequence's policy temporal input."""
-        if self.policy_temporal_input == 'plain':
+        if self.policy_temporal_input == 'plain' or not self.policy_temporal_time:
             if stream.last_frame is None:
                 raise ValueError('Observe a frame before stepping the policy temporal encoder')
-            frame = getattr(stream, 'last_policy_frame', None)
-            return self.policy_temporal_encoder.project(*(stream.last_frame if frame is None else frame))[:, 0]
+            return self.policy_temporal_inputs(stream.last_frame, None,
+                getattr(stream, 'last_policy_frame', None))[:, 0]
         return stream.last_summary
 
     def action_condition(self, visual, states, intent=None, text_emb=None):

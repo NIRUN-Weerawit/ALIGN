@@ -176,6 +176,8 @@ def load_intention_model(
         policy_temporal_width=cfg.get('policy_temporal_width',128),
         policy_temporal_layers=cfg.get('policy_temporal_layers',1),
         policy_temporal_input=cfg.get('policy_temporal_input','observer_summary'),
+        policy_temporal_recurrence=cfg.get('policy_temporal_recurrence', 'mamba'),
+        policy_temporal_time=cfg.get('policy_temporal_time', True),
         # V4 args (default to False/0 for backward compat with V3 checkpoints)
         use_intent_tokens=cfg.get("use_intent_tokens", False),
         num_intent_tokens=cfg.get("num_intent_tokens", 2),

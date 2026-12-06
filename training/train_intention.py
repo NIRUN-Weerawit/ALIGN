@@ -411,6 +411,8 @@ def build_model(args, num_cameras, device):
         policy_temporal_width=getattr(args,'policy_temporal_width',128),
         policy_temporal_layers=getattr(args,'policy_temporal_layers',1),
         policy_temporal_input=getattr(args,'policy_temporal_input','observer_summary'),
+        policy_temporal_recurrence=getattr(args, 'policy_temporal_recurrence', 'mamba'),
+        policy_temporal_time=getattr(args, 'policy_temporal_time', 'on') == 'on',
     )
     model = model.to(device)
     return model
